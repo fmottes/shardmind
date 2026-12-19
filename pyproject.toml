@@ -3,7 +3,7 @@ name = "shardmind"
 version = "0.2.0"
 description = "MCP-first local research memory system."
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Francesco" }]
 # FastMCP strict input schemas currently rely on private registration internals;
@@ -29,7 +29,7 @@ packages = ["src/shardmind"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]

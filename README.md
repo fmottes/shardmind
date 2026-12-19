@@ -12,7 +12,7 @@ Current state:
 ## Install
 
 Requirements:
-- Python 3.10+
+- Python 3.11+
 - `uv`
 
 Install the project and contributor tooling:
@@ -29,8 +29,6 @@ uv run ruff format --check .
 uv run python -m unittest discover -s tests -v
 uv build
 ```
-
-Contributor workflow details live in `CONTRIBUTING.md`.
 
 ## Run
 
