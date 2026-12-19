@@ -33,7 +33,10 @@ server-side LLM generation are intentionally deferred.
   preserving object type and id.
 - `shardmind.delete_object` deletes an existing object by id and removes it from the derived index.
 - `shardmind.reindex_all` rebuilds the derived index from the vault and reports skipped malformed
-  paths.
+  or duplicate paths.
+- `shardmind.sync_index` incrementally synchronizes the derived index with changed, added, or
+  removed vault files.
+- `shardmind.get_object` accepts either `id` or `relative_path` (mutually exclusive).
 - `destination` remains supported for note creation as a backward-compatible shortcut, but it is
   mutually exclusive with `relative_path`.
 
@@ -60,6 +63,7 @@ UV_CACHE_DIR=.uv-cache uv run python -m unittest discover -s tests -v
 UV_CACHE_DIR=.uv-cache uv run shardmind-mcp
 UV_CACHE_DIR=.uv-cache uv run shardmind serve-mcp
 UV_CACHE_DIR=.uv-cache uv run shardmind init-vault
+UV_CACHE_DIR=.uv-cache uv run shardmind sync-index
 UV_CACHE_DIR=.uv-cache uv run shardmind invoke shardmind.create_note '{"title":"Example","content":"Hello"}'
 ```
 
@@ -73,6 +77,8 @@ UV_CACHE_DIR=.uv-cache uv run shardmind invoke shardmind.create_note '{"title":"
   reorganization agents; do not bypass them with arbitrary file edits.
 - `shardmind.reindex_all` is the intended MCP repair tool when the derived index must be rebuilt
   from vault state.
-- `shardmind.edit_paper_card` applies structured section patches from the MCP client; it does
-  not generate LLM content server-side.
+- `shardmind.edit_paper_card` applies structured section and metadata patches (including `title`)
+  from the MCP client; it does not generate LLM content server-side.
+- `shardmind.edit_note` and `shardmind.edit_paper_card` support incremental `add_tags` and
+  `remove_tags` (mutually exclusive with `metadata.tags`).
 - `shardmind.append_to_note` still appends only to the note `Content` section.

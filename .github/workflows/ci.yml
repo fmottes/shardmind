@@ -11,6 +11,10 @@ on:
 jobs:
   ci:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
 
     steps:
       - name: Checkout
@@ -19,7 +23,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: ${{ matrix.python-version }}
 
       - name: Set up uv
         uses: astral-sh/setup-uv@v5
@@ -38,3 +42,18 @@ jobs:
 
       - name: Build package
         run: uv build
+
+      - name: Smoke-test built wheel outside repo
+        shell: bash
+        run: |
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          uv venv "$TMPDIR/venv" --python "${{ matrix.python-version }}"
+          uv pip install --python "$TMPDIR/venv/bin/python" dist/*.whl
+          cd /tmp
+          SHARDMIND_VAULT_PATH="$TMPDIR/vault" \
+          SHARDMIND_SQLITE_PATH="$TMPDIR/shardmind.sqlite3" \
+            "$TMPDIR/venv/bin/shardmind" init-vault
+          SHARDMIND_VAULT_PATH="$TMPDIR/vault" \
+          SHARDMIND_SQLITE_PATH="$TMPDIR/shardmind.sqlite3" \
+            "$TMPDIR/venv/bin/shardmind" invoke shardmind_create_note '{"title":"Wheel smoke","content":"ok"}'

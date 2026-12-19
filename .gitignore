@@ -197,6 +197,7 @@ cython_debug/
 
 # Local development scratch
 .DS_Store
+.claude/
 dev-docs/
 
 # Cursor

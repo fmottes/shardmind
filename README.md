@@ -42,6 +42,7 @@ Useful commands:
 ```bash
 uv run shardmind init-vault
 uv run shardmind reindex-all
+uv run shardmind sync-index
 uv run shardmind-mcp
 ```
 
@@ -113,6 +114,7 @@ Current exported MCP tools:
 - `shardmind_move_object`
 - `shardmind_delete_object`
 - `shardmind_reindex_all`
+- `shardmind_sync_index`
 - `shardmind_list_objects`
 - `shardmind_list_tags`
 - `shardmind_search`
@@ -141,7 +143,11 @@ well:
   changing its id.
 - `shardmind_delete_object` deletes an existing object by id and removes it from the derived index.
 - `shardmind_reindex_all` manually rebuilds the derived SQLite index from the vault and reports any
-  skipped malformed paths. Calls `uv run shardmind reindex-all`, which is the supported repair path after manual vault edits or index drift.
+  skipped malformed or duplicate-citekey paths, using the same rebuild pipeline as
+  `uv run shardmind reindex-all` (the supported repair path after manual vault edits or index
+  drift).
+- `shardmind_sync_index` incrementally synchronizes the derived SQLite index with changed, added,
+  or removed vault files.
 - `shardmind_get_object`, `shardmind_list_objects`, and `shardmind_search` return `note_title` or
   `paper_title` plus a `wikilink` file stem so MCP clients can create correct Obsidian links
   without confusing frontmatter title with link target.
