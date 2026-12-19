@@ -46,6 +46,7 @@ server-side LLM generation are intentionally deferred.
 
 - Use `uv` for dependency management and Python commands.
 - Use `ruff` for linting and formatting.
+- Commit after every meaningful unit of work once lint and tests pass.
 - Keep implementations stdlib-first unless a dependency is needed for the product surface.
 - The MCP surface is the main interface. Prefer changes that improve the server contract, tool
   registration, and runtime behavior before adding local-only helpers.
