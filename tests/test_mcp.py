@@ -667,6 +667,7 @@ class MCPToolsTest(unittest.TestCase):
             "shardmind_delete_object",
             "shardmind_edit_note",
             "shardmind_edit_paper_card",
+            "shardmind_get_links",
             "shardmind_get_object",
             "shardmind_list_objects",
             "shardmind_list_tags",
@@ -676,9 +677,10 @@ class MCPToolsTest(unittest.TestCase):
             "shardmind_sync_index",
         }
         self.assertEqual(set(tools.keys()), expected_names)
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
 
         read_only_tools = {
+            "shardmind_get_links",
             "shardmind_get_object",
             "shardmind_list_objects",
             "shardmind_list_tags",
@@ -1230,6 +1232,7 @@ class MCPToolsTest(unittest.TestCase):
         server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
         tools = server._tool_manager._tools  # noqa: SLF001
         cases = [
+            ("shardmind_get_links", {"id": "note-1", "limit": True}),
             ("shardmind_list_objects", {"limit": True}),
             ("shardmind_search", {"query": "x", "top_k": True}),
             ("shardmind_create_paper_card", {"title": "T", "year": True}),
@@ -1271,3 +1274,452 @@ class MCPToolsTest(unittest.TestCase):
 
         self.assertTrue(listed["ok"])
         self.assertLessEqual(spy.call_count, 1)
+
+    def test_get_links_directions_filters_limit_and_alias(self) -> None:
+        paper = self.runtime.tools.create_paper_card(
+            title="Attention Paper",
+            relative_path="library/papers/attention-paper.md",
+        )
+        related_note = self.runtime.tools.create_note(
+            title="Related Note",
+            content="Mentions [[hub-note]] back.",
+            relative_path="notes/inbox/related-note.md",
+        )
+        hub = self.runtime.tools.create_note(
+            title="Hub Note",
+            content=(
+                "Cites [[attention-paper|Vaswani et al.]], references [[related-note]], "
+                "and points to [[missing-target]]."
+            ),
+            relative_path="notes/inbox/hub-note.md",
+        )
+        for resp in (paper, related_note, hub):
+            self.assertTrue(resp["ok"])
+
+        both = self.runtime.tools.invoke("shardmind.get_links", {"id": hub["result"]["id"]})
+        self.assertTrue(both["ok"])
+        res = both["result"]
+        self.assertEqual(res["id"], hub["result"]["id"])
+        self.assertEqual(res["note_title"], "Hub Note")
+        self.assertEqual(res["wikilink"], "hub-note")
+        self.assertEqual(res["direction"], "both")
+        self.assertEqual(
+            {item["id"] for item in res["outgoing"]},
+            {paper["result"]["id"], related_note["result"]["id"]},
+        )
+        self.assertEqual(
+            [item["id"] for item in res["incoming"]],
+            [related_note["result"]["id"]],
+        )
+        self.assertEqual(
+            res["unresolved"],
+            [{"target": "missing-target", "sections": ["Content"]}],
+        )
+
+        papers_only = self.runtime.tools.get_links(
+            id=hub["result"]["id"],
+            direction="outgoing",
+            object_types=["paper-card"],
+        )
+        self.assertTrue(papers_only["ok"])
+        self.assertEqual(len(papers_only["result"]["outgoing"]), 1)
+        self.assertEqual(papers_only["result"]["outgoing"][0]["id"], paper["result"]["id"])
+        self.assertEqual(papers_only["result"]["outgoing"][0]["paper_title"], "Attention Paper")
+        self.assertEqual(papers_only["result"]["outgoing"][0]["wikilink"], "attention-paper")
+        self.assertEqual(papers_only["result"]["outgoing"][0]["sections"], ["Content"])
+        self.assertEqual(papers_only["result"]["incoming"], [])
+        self.assertEqual(
+            papers_only["result"]["unresolved"],
+            [{"target": "missing-target", "sections": ["Content"]}],
+        )
+
+        paper_citations = self.runtime.tools.get_links(
+            id=paper["result"]["id"],
+            direction="incoming",
+            object_types=["note"],
+        )
+        self.assertTrue(paper_citations["ok"])
+        self.assertEqual(paper_citations["result"]["outgoing"], [])
+        self.assertEqual(paper_citations["result"]["unresolved"], [])
+        self.assertEqual(
+            [item["id"] for item in paper_citations["result"]["incoming"]],
+            [hub["result"]["id"]],
+        )
+        self.assertEqual(paper_citations["result"]["incoming"][0]["note_title"], "Hub Note")
+
+        limited = self.runtime.tools.get_links(
+            id=hub["result"]["id"],
+            direction="outgoing",
+            limit=1,
+        )
+        self.assertTrue(limited["ok"])
+        self.assertEqual(len(limited["result"]["outgoing"]), 1)
+
+    def test_get_links_validation_and_not_found(self) -> None:
+        missing = self.runtime.tools.get_links(id="note-does-not-exist")
+        self.assertFalse(missing["ok"])
+        self.assertEqual(missing["error"]["code"], "OBJECT_NOT_FOUND")
+
+        empty = self.runtime.tools.get_links(id="   ")
+        self.assertFalse(empty["ok"])
+        self.assertEqual(empty["error"]["code"], "INVALID_INPUT")
+
+        bad_cases = [
+            {"id": "note-1", "direction": "sideways"},
+            {"id": "note-1", "limit": 0},
+            {"id": "note-1", "limit": 201},
+            {"id": "note-1", "limit": True},
+            {"id": "note-1", "extra": 1},
+        ]
+        for payload in bad_cases:
+            with self.subTest(payload=payload):
+                resp = self.runtime.tools.invoke("shardmind_get_links", payload)
+                self.assertFalse(resp["ok"])
+                self.assertEqual(resp["error"]["code"], "INVALID_INPUT")
+
+    def test_get_links_tracks_move_and_delete(self) -> None:
+        target = self.runtime.tools.create_note(
+            title="Target",
+            content="Target body",
+            relative_path="notes/inbox/target-stem.md",
+        )
+        source = self.runtime.tools.create_note(
+            title="Source",
+            content="See [[target-stem]].",
+            relative_path="notes/inbox/source.md",
+        )
+        self.assertTrue(target["ok"])
+        self.assertTrue(source["ok"])
+
+        # Move keeping same stem preserves link with updated path.
+        moved_same = self.runtime.tools.move_object(
+            id=target["result"]["id"],
+            relative_path="archive/2026/target-stem.md",
+        )
+        self.assertTrue(moved_same["ok"])
+        links_same = self.runtime.tools.get_links(id=source["result"]["id"])
+        self.assertTrue(links_same["ok"])
+        self.assertEqual(
+            links_same["result"]["outgoing"][0]["path"],
+            "archive/2026/target-stem.md",
+        )
+        self.assertEqual(links_same["result"]["unresolved"], [])
+
+        # Move to a new stem turns the reference unresolved and drops incoming backlink.
+        moved_renamed = self.runtime.tools.move_object(
+            id=target["result"]["id"],
+            relative_path="archive/2026/renamed-stem.md",
+        )
+        self.assertTrue(moved_renamed["ok"])
+        links_renamed = self.runtime.tools.get_links(id=source["result"]["id"])
+        self.assertTrue(links_renamed["ok"])
+        self.assertEqual(links_renamed["result"]["outgoing"], [])
+        self.assertEqual(
+            links_renamed["result"]["unresolved"],
+            [{"target": "target-stem", "sections": ["Content"]}],
+        )
+        target_incoming = self.runtime.tools.get_links(
+            id=target["result"]["id"],
+            direction="incoming",
+        )
+        self.assertTrue(target_incoming["ok"])
+        self.assertEqual(target_incoming["result"]["incoming"], [])
+
+        # Delete target moves outgoing link to unresolved; delete source removes incoming.
+        target_two = self.runtime.tools.create_note(
+            title="Target Two",
+            content="Target two body",
+            relative_path="notes/inbox/target-two.md",
+        )
+        source_two = self.runtime.tools.create_note(
+            title="Source Two",
+            content="See [[target-two]].",
+            relative_path="notes/inbox/source-two.md",
+        )
+        self.assertTrue(target_two["ok"])
+        self.assertTrue(source_two["ok"])
+
+        self.assertTrue(self.runtime.tools.delete_object(id=target_two["result"]["id"])["ok"])
+        after_target_del = self.runtime.tools.get_links(id=source_two["result"]["id"])
+        self.assertTrue(after_target_del["ok"])
+        self.assertEqual(after_target_del["result"]["outgoing"], [])
+        self.assertEqual(
+            after_target_del["result"]["unresolved"],
+            [{"target": "target-two", "sections": ["Content"]}],
+        )
+
+        # Deleting source removes incoming link.
+        target_three = self.runtime.tools.create_note(
+            title="Target Three",
+            content="body",
+            relative_path="notes/inbox/target-three.md",
+        )
+        source_three = self.runtime.tools.create_note(
+            title="Source Three",
+            content="Points to [[target-three]].",
+            relative_path="notes/inbox/source-three.md",
+        )
+        self.assertTrue(target_three["ok"])
+        self.assertTrue(source_three["ok"])
+        self.assertTrue(self.runtime.tools.delete_object(id=source_three["result"]["id"])["ok"])
+        after_source_del = self.runtime.tools.get_links(
+            id=target_three["result"]["id"],
+            direction="incoming",
+        )
+        self.assertTrue(after_source_del["ok"])
+        self.assertEqual(after_source_del["result"]["incoming"], [])
+
+    def test_get_links_reconciles_external_edits_and_deletes_with_single_scan(self) -> None:
+        focal = self.runtime.tools.create_note(
+            title="Focal",
+            content="Initial body",
+            relative_path="notes/inbox/focal.md",
+        )
+        ghost_targets = [
+            self.runtime.tools.create_note(
+                title=f"Ghost {idx}",
+                content="body",
+                relative_path=f"notes/inbox/ghost-{idx}.md",
+            )
+            for idx in range(3)
+        ]
+        linker = self.runtime.tools.create_note(
+            title="Linker",
+            content="Links to [[focal]].",
+            relative_path="notes/inbox/linker.md",
+        )
+        for resp in (focal, linker, *ghost_targets):
+            self.assertTrue(resp["ok"])
+
+        # Externally edit focal to add links to all three ghosts.
+        focal_path = self.runtime.settings.vault_path / focal["result"]["path"]
+        focal_path.write_text(
+            focal_path.read_text(encoding="utf-8").replace(
+                "Initial body",
+                "Now links [[ghost-0]] [[ghost-1]] [[ghost-2]].",
+            ),
+            encoding="utf-8",
+        )
+        st_focal = focal_path.stat()
+        os.utime(focal_path, ns=(st_focal.st_atime_ns, st_focal.st_mtime_ns + 1_000_000_000))
+
+        # Delete all three ghosts externally before calling get_links.
+        for resp in ghost_targets:
+            (self.runtime.settings.vault_path / resp["result"]["path"]).unlink()
+
+        with patch.object(
+            self.runtime.vault,
+            "build_vault_id_map",
+            wraps=self.runtime.vault.build_vault_id_map,
+        ) as spy:
+            focal_links = self.runtime.tools.get_links(id=focal["result"]["id"])
+
+        self.assertTrue(focal_links["ok"])
+        self.assertEqual(focal_links["result"]["outgoing"], [])
+        self.assertEqual(
+            [item["target"] for item in focal_links["result"]["unresolved"]],
+            ["ghost-0", "ghost-1", "ghost-2"],
+        )
+        self.assertEqual(
+            [item["id"] for item in focal_links["result"]["incoming"]],
+            [linker["result"]["id"]],
+        )
+        self.assertLessEqual(spy.call_count, 1)
+
+        # Externally remove the link from linker; get_links(focal, incoming) drops it.
+        linker_path = self.runtime.settings.vault_path / linker["result"]["path"]
+        linker_path.write_text(
+            linker_path.read_text(encoding="utf-8").replace(
+                "Links to [[focal]].",
+                "No links here.",
+            ),
+            encoding="utf-8",
+        )
+        st_linker = linker_path.stat()
+        os.utime(linker_path, ns=(st_linker.st_atime_ns, st_linker.st_mtime_ns + 1_000_000_000))
+
+        after_edit = self.runtime.tools.get_links(
+            id=focal["result"]["id"],
+            direction="incoming",
+        )
+        self.assertTrue(after_edit["ok"])
+        self.assertEqual(after_edit["result"]["incoming"], [])
+
+    def test_get_links_tolerates_external_duplicate_citekey_and_syncs_forward_links(self) -> None:
+        pc1 = self.runtime.tools.create_paper_card(
+            title="Dup One",
+            citekey="one2025dup",
+            relative_path="library/papers/dup-one.md",
+        )
+        pc2 = self.runtime.tools.create_paper_card(
+            title="Dup Two",
+            citekey="two2026dup",
+            relative_path="library/papers/dup-two.md",
+        )
+        note = self.runtime.tools.create_note(
+            title="Citer",
+            content="Cites [[dup-two]] and [[external-future]].",
+            relative_path="notes/inbox/citer.md",
+        )
+        for resp in (pc1, pc2, note):
+            self.assertTrue(resp["ok"])
+
+        disk_pc2 = self.runtime.settings.vault_path / pc2["result"]["path"]
+        disk_pc2.write_text(
+            disk_pc2.read_text(encoding="utf-8").replace("two2026dup", "one2025dup"),
+            encoding="utf-8",
+        )
+        st = disk_pc2.stat()
+        os.utime(disk_pc2, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        links = self.runtime.tools.get_links(id=note["result"]["id"])
+        self.assertTrue(links["ok"])
+        self.assertEqual(
+            [item["id"] for item in links["result"]["outgoing"]],
+            [pc2["result"]["id"]],
+        )
+
+        # Create an unindexed note on disk and confirm sync_index resolves the forward link.
+        ext = self.runtime.tools.create_note(
+            title="External Future",
+            content="Added externally",
+            relative_path="notes/inbox/external-future.md",
+        )
+        self.assertTrue(ext["ok"])
+        self.runtime.index.remove_object(ext["result"]["id"])
+
+        synced = self.runtime.tools.sync_index()
+        self.assertTrue(synced["ok"])
+        self.assertEqual(synced["result"]["added"], 1)
+
+        resolved = self.runtime.tools.get_links(id=note["result"]["id"])
+        self.assertTrue(resolved["ok"])
+        self.assertEqual(
+            {item["id"] for item in resolved["result"]["outgoing"]},
+            {pc2["result"]["id"], ext["result"]["id"]},
+        )
+        self.assertEqual(resolved["result"]["unresolved"], [])
+
+    def test_get_links_incoming_reconciles_deleted_shadowing_sibling(self) -> None:
+        shallow = self.runtime.tools.create_note(
+            title="Shallow Collide",
+            content="shadows deeper file",
+            relative_path="archive/collide.md",
+        )
+        deep = self.runtime.tools.create_note(
+            title="Deep Collide",
+            content="shadowed initially",
+            relative_path="notes/sub/collide.md",
+        )
+        linker = self.runtime.tools.create_note(
+            title="Linker",
+            content="Links to [[collide]].",
+            relative_path="notes/inbox/collide-linker.md",
+        )
+        for resp in (shallow, deep, linker):
+            self.assertTrue(resp["ok"])
+
+        initial = self.runtime.tools.get_links(id=deep["result"]["id"], direction="incoming")
+        self.assertTrue(initial["ok"])
+        self.assertEqual(initial["result"]["incoming"], [])
+
+        # Delete the shadowing sibling externally; get_links(deep) should immediately uncover it.
+        (self.runtime.settings.vault_path / shallow["result"]["path"]).unlink()
+
+        after_delete = self.runtime.tools.get_links(
+            id=deep["result"]["id"],
+            direction="incoming",
+        )
+        self.assertTrue(after_delete["ok"])
+        self.assertEqual(
+            [item["id"] for item in after_delete["result"]["incoming"]],
+            [linker["result"]["id"]],
+        )
+
+    def test_get_links_incoming_drops_removed_link_from_conflicting_paper_card(self) -> None:
+        focal = self.runtime.tools.create_note(
+            title="Focal Target",
+            content="Target note",
+            relative_path="notes/inbox/focal-target.md",
+        )
+        pc1 = self.runtime.tools.create_paper_card(
+            title="Primary Citekey",
+            citekey="prim2025key",
+            relative_path="library/papers/primary-key.md",
+        )
+        pc2 = self.runtime.tools.create_paper_card(
+            title="Conflicting Citer",
+            citekey="conf2026key",
+            sections={"related_links": "References [[focal-target]]."},
+            relative_path="library/papers/conflicting-citer.md",
+        )
+        for resp in (focal, pc1, pc2):
+            self.assertTrue(resp["ok"])
+
+        initial = self.runtime.tools.get_links(id=focal["result"]["id"], direction="incoming")
+        self.assertTrue(initial["ok"])
+        self.assertEqual(
+            [item["id"] for item in initial["result"]["incoming"]],
+            [pc2["result"]["id"]],
+        )
+
+        # Externally introduce a duplicate citekey AND remove the [[focal-target]] link.
+        disk_pc2 = self.runtime.settings.vault_path / pc2["result"]["path"]
+        updated_text = (
+            disk_pc2.read_text(encoding="utf-8")
+            .replace("conf2026key", "prim2025key")
+            .replace("References [[focal-target]].", "No links anymore.")
+        )
+        disk_pc2.write_text(updated_text, encoding="utf-8")
+        st = disk_pc2.stat()
+        os.utime(disk_pc2, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        after = self.runtime.tools.get_links(id=focal["result"]["id"], direction="incoming")
+        self.assertTrue(after["ok"])
+        self.assertEqual(after["result"]["incoming"], [])
+
+    def test_fastmcp_get_links_rejects_invalid_direction_limit_and_extra_fields(self) -> None:
+        server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
+        get_links_tool = server._tool_manager._tools["shardmind_get_links"]  # noqa: SLF001
+        invalid_payloads = [
+            {"id": "note-1", "direction": "sideways"},
+            {"id": "note-1", "limit": 0},
+            {"id": "note-1", "limit": 201},
+            {"id": "note-1", "unknown": "value"},
+        ]
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                with self.assertRaises(ToolError):
+                    anyio.run(get_links_tool.run, payload)
+
+    def test_get_links_resolves_nfd_filename_from_nfc_wikilink(self) -> None:
+        nfd_target = self.runtime.tools.create_note(
+            title="Cafe NFD",
+            content="Espresso",
+            relative_path="notes/inbox/Cafe\u0301.md",
+        )
+        nfc_source = self.runtime.tools.create_note(
+            title="Source NFC",
+            content="References [[Caf\u00e9]].",
+            relative_path="notes/inbox/source-nfc.md",
+        )
+        self.assertTrue(nfd_target["ok"])
+        self.assertTrue(nfc_source["ok"])
+
+        source_links = self.runtime.tools.get_links(id=nfc_source["result"]["id"])
+        self.assertTrue(source_links["ok"])
+        self.assertEqual(
+            [item["id"] for item in source_links["result"]["outgoing"]],
+            [nfd_target["result"]["id"]],
+        )
+        self.assertEqual(source_links["result"]["unresolved"], [])
+
+        target_links = self.runtime.tools.get_links(
+            id=nfd_target["result"]["id"],
+            direction="incoming",
+        )
+        self.assertTrue(target_links["ok"])
+        self.assertEqual(
+            [item["id"] for item in target_links["result"]["incoming"]],
+            [nfc_source["result"]["id"]],
+        )

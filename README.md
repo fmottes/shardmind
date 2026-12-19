@@ -108,6 +108,7 @@ Current exported MCP tools:
 - `shardmind_edit_note`
 - `shardmind_create_paper_card`
 - `shardmind_edit_paper_card`
+- `shardmind_get_links`
 - `shardmind_get_object`
 - `shardmind_move_object`
 - `shardmind_delete_object`
@@ -149,3 +150,5 @@ well:
 - `shardmind_get_object`, `shardmind_list_objects`, and `shardmind_search` return `note_title` or
   `paper_title` plus a `wikilink` file stem so MCP clients can create correct Obsidian links
   without confusing frontmatter title with link target.
+- `shardmind_get_links` traverses resolved outgoing wikilinks, incoming backlinks/citations, and
+  unresolved outgoing wikilink targets from the derived SQLite link graph.

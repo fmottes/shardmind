@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import logging
+import unicodedata
 from collections.abc import Callable
+from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
@@ -600,6 +602,84 @@ class KnowledgeTools:
 
         return self._execute_tool("shardmind.get_object", run)
 
+    @tool_spec(
+        "shardmind_get_links",
+        "shardmind.get_links",
+        read_only=True,
+        open_world=False,
+    )
+    def get_links(
+        self,
+        id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
+        direction: Annotated[
+            Literal["both", "outgoing", "incoming"],
+            Field(
+                description=(
+                    "Link traversal direction: 'outgoing' for objects referenced by this object, "
+                    "'incoming' for backlinks and citations pointing to this object, or 'both'."
+                )
+            ),
+        ] = "both",
+        object_types: Annotated[
+            list[Literal["note", "paper-card"]] | None,
+            Field(
+                description=(
+                    "Optional object-type filter for resolved linked neighbors, for example "
+                    "['paper-card'] to list cited papers or ['note'] to list citing notes. "
+                    "Does not filter unresolved outgoing targets."
+                )
+            ),
+        ] = None,
+        limit: Annotated[
+            StrictInt,
+            Field(
+                ge=1,
+                le=200,
+                description="Maximum number of resolved links to return per direction.",
+            ),
+        ] = 100,
+    ) -> dict[str, object]:
+        """Traverse outgoing wikilinks, incoming backlinks/citations, and unresolved targets."""
+
+        def run() -> dict[str, object]:
+            self._require_non_empty_string(id, "id")
+            record, path = self.vault.read_object(id)
+            scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None] = [None]
+            if direction in {"outgoing", "both"}:
+                outgoing, unresolved = self._get_live_outgoing_links(
+                    record.id,
+                    object_types=object_types,
+                    limit=limit,
+                    scan_cache_holder=scan_cache_holder,
+                )
+            else:
+                outgoing, unresolved = [], []
+            if direction in {"incoming", "both"}:
+                incoming = self._get_live_incoming_links(
+                    record.id,
+                    object_types=object_types,
+                    limit=limit,
+                    scan_cache_holder=scan_cache_holder,
+                )
+            else:
+                incoming = []
+            return {
+                "ok": True,
+                "result": {
+                    "id": record.id,
+                    "type": record.type,
+                    "path": path,
+                    **titled_fields(record.type, record.title),
+                    **path_reference_fields(path),
+                    "direction": direction,
+                    "outgoing": outgoing,
+                    "incoming": incoming,
+                    "unresolved": unresolved,
+                },
+            }
+
+        return self._execute_tool("shardmind.get_links", run)
+
     @tool_spec("shardmind_move_object", "shardmind.move_object", open_world=False)
     def move_object(
         self,
@@ -1134,6 +1214,200 @@ class KnowledgeTools:
             if not stale_found:
                 return live_results[:top_k]
         return live_results[:top_k]
+
+    def _format_link_node(
+        self,
+        *,
+        doc_id: str,
+        obj_type: str,
+        title: str,
+        path: str,
+        sections: list[str],
+    ) -> dict[str, object]:
+        return {
+            "id": doc_id,
+            "type": obj_type,
+            "path": path,
+            **titled_fields(obj_type, title),
+            **path_reference_fields(path),
+            "sections": list(sections),
+        }
+
+    def _get_live_outgoing_links(
+        self,
+        document_id: str,
+        *,
+        object_types: list[Literal["note", "paper-card"]] | None,
+        limit: int,
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None],
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        reindexed_ids: set[str] = set()
+        live_outgoing: list[dict[str, object]] = []
+        unresolved: list[dict[str, object]] = []
+        for _ in range(64):
+            stale_found = False
+            live_outgoing = []
+            indexed_outgoing, unresolved = self.index.get_outgoing_links(
+                document_id,
+                object_types=object_types,
+                limit=limit,
+            )
+            for candidate in indexed_outgoing:
+                doc_id = str(candidate["id"])
+                doc_path = str(candidate["path"])
+                raw_mtime = candidate.get("mtime_ns")
+                raw_size = candidate.get("size")
+                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
+                size = raw_size if isinstance(raw_size, int) else 0
+                status_tag, resolved = self._reconcile_with_cache(
+                    doc_id,
+                    doc_path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
+                )
+                if status_tag == "deleted":
+                    stale_found = True
+                    continue
+                sections = candidate["sections"]
+                assert isinstance(sections, list)
+                if status_tag == "fresh":
+                    live_outgoing.append(
+                        self._format_link_node(
+                            doc_id=doc_id,
+                            obj_type=str(candidate["type"]),
+                            title=str(candidate["title"]),
+                            path=doc_path,
+                            sections=sections,
+                        )
+                    )
+                    continue
+                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
+                    reindexed_ids.add(doc_id)
+                    stale_found = True
+                    continue
+                assert resolved is not None
+                live_record, live_path = resolved
+                if status_tag == "conflict" and (
+                    unicodedata.normalize("NFC", PurePosixPath(live_path).stem).casefold()
+                    != unicodedata.normalize("NFC", PurePosixPath(doc_path).stem).casefold()
+                ):
+                    continue
+                if object_types and live_record.type not in object_types:
+                    continue
+                live_outgoing.append(
+                    self._format_link_node(
+                        doc_id=live_record.id,
+                        obj_type=live_record.type,
+                        title=live_record.title,
+                        path=live_path,
+                        sections=sections,
+                    )
+                )
+            if not stale_found:
+                return live_outgoing[:limit], unresolved
+        return live_outgoing[:limit], unresolved
+
+    def _get_live_incoming_links(
+        self,
+        document_id: str,
+        *,
+        object_types: list[Literal["note", "paper-card"]] | None,
+        limit: int,
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None],
+    ) -> list[dict[str, object]]:
+        reindexed_ids: set[str] = set()
+        live_incoming: list[dict[str, object]] = []
+        for _ in range(64):
+            stale_found = False
+            live_incoming = []
+            for sibling in self.index.get_same_stem_documents(document_id):
+                sib_id = str(sibling["id"])
+                if sib_id in reindexed_ids:
+                    continue
+                sib_path = str(sibling["path"])
+                raw_mtime = sibling.get("mtime_ns")
+                raw_size = sibling.get("size")
+                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
+                size = raw_size if isinstance(raw_size, int) else 0
+                status_tag, _ = self._reconcile_with_cache(
+                    sib_id,
+                    sib_path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
+                )
+                if status_tag == "deleted":
+                    stale_found = True
+                elif status_tag in {"updated", "moved"}:
+                    reindexed_ids.add(sib_id)
+                    stale_found = True
+            if stale_found:
+                continue
+            indexed_incoming = self.index.get_incoming_links(
+                document_id,
+                object_types=object_types,
+                limit=limit,
+            )
+            for candidate in indexed_incoming:
+                doc_id = str(candidate["id"])
+                doc_path = str(candidate["path"])
+                raw_mtime = candidate.get("mtime_ns")
+                raw_size = candidate.get("size")
+                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
+                size = raw_size if isinstance(raw_size, int) else 0
+                status_tag, resolved = self._reconcile_with_cache(
+                    doc_id,
+                    doc_path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
+                )
+                if status_tag == "deleted":
+                    stale_found = True
+                    continue
+                sections = candidate["sections"]
+                assert isinstance(sections, list)
+                if status_tag == "fresh":
+                    live_incoming.append(
+                        self._format_link_node(
+                            doc_id=doc_id,
+                            obj_type=str(candidate["type"]),
+                            title=str(candidate["title"]),
+                            path=doc_path,
+                            sections=sections,
+                        )
+                    )
+                    continue
+                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
+                    reindexed_ids.add(doc_id)
+                    stale_found = True
+                    continue
+                assert resolved is not None
+                live_record, live_path = resolved
+                if object_types and live_record.type not in object_types:
+                    continue
+                node_sections = list(sections)
+                if status_tag == "conflict":
+                    live_sections = self.index.live_incoming_sections_for_record(
+                        live_record,
+                        document_id,
+                    )
+                    if not live_sections:
+                        continue
+                    node_sections = live_sections
+                live_incoming.append(
+                    self._format_link_node(
+                        doc_id=live_record.id,
+                        obj_type=live_record.type,
+                        title=live_record.title,
+                        path=live_path,
+                        sections=node_sections,
+                    )
+                )
+            if not stale_found:
+                return live_incoming[:limit]
+        return live_incoming[:limit]
 
     def _list_live_tags(
         self,

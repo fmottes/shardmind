@@ -3,14 +3,75 @@
 from __future__ import annotations
 
 import sqlite3
+import unicodedata
 from collections.abc import Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from shardmind.models import Note, ObjectRecord, PaperCard, SearchResult
 from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
 from shardmind.vault.ids import slugify
+from shardmind.vault.links import extract_wikilinks
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+_STEM_BATCH_SIZE = 500
+
+
+def _nfc(value: str) -> str:
+    return unicodedata.normalize("NFC", value)
+
+
+def _fold_text(value: str) -> str:
+    return _nfc(value).casefold()
+
+
+def _matches_target_path(doc_path: str, target_path: str, *, case_sensitive: bool) -> bool:
+    if not target_path:
+        return True
+    if case_sensitive:
+        doc_norm = _nfc(doc_path)
+        target_norm = _nfc(target_path)
+        return doc_norm == target_norm or doc_norm.endswith(f"/{target_norm}")
+    doc_cf = _fold_text(doc_path)
+    target_cf = _fold_text(target_path)
+    return doc_cf == target_cf or doc_cf.endswith(f"/{target_cf}")
+
+
+def _resolve_target_document(
+    target_stem: str,
+    target_path: str,
+    stem_candidates: Sequence[sqlite3.Row],
+) -> sqlite3.Row | None:
+    if not stem_candidates:
+        return None
+    if target_path:
+        matching = [
+            row
+            for row in stem_candidates
+            if _matches_target_path(str(row["path"]), target_path, case_sensitive=False)
+        ]
+    else:
+        matching = list(stem_candidates)
+    if not matching:
+        return None
+    if target_path:
+        exact_case = [
+            row
+            for row in matching
+            if _matches_target_path(str(row["path"]), target_path, case_sensitive=True)
+        ]
+    else:
+        target_stem_nfc = _nfc(target_stem)
+        exact_case = [row for row in matching if _nfc(str(row["stem"])) == target_stem_nfc]
+    pool = exact_case or matching
+    return min(
+        pool,
+        key=lambda row: (
+            str(row["path"]).count("/"),
+            _fold_text(str(row["path"])),
+            str(row["path"]),
+            str(row["id"]),
+        ),
+    )
 
 
 def _quote_identifier(name: str) -> str:
@@ -53,7 +114,9 @@ _CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         status TEXT NOT NULL DEFAULT '',
         year INTEGER,
         mtime_ns INTEGER NOT NULL DEFAULT 0,
-        size INTEGER NOT NULL DEFAULT 0
+        size INTEGER NOT NULL DEFAULT 0,
+        stem TEXT NOT NULL DEFAULT '',
+        stem_fold TEXT NOT NULL DEFAULT ''
     )
     """,
     """
@@ -72,6 +135,10 @@ _CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS documents_path_idx
     ON documents(path)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_stem_fold_idx
+    ON documents(stem_fold)
     """,
     """
     CREATE INDEX IF NOT EXISTS documents_paper_title_idx
@@ -122,6 +189,26 @@ _CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS embeddings_document_id_idx
     ON embeddings(document_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS links (
+        source_id TEXT NOT NULL,
+        target_ref TEXT NOT NULL,
+        target_stem TEXT NOT NULL,
+        target_stem_fold TEXT NOT NULL DEFAULT '',
+        target_path TEXT NOT NULL DEFAULT '',
+        section_name TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY(source_id) REFERENCES documents(id) ON DELETE CASCADE,
+        PRIMARY KEY(source_id, target_ref, section_name)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS links_source_id_idx
+    ON links(source_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS links_target_stem_fold_idx
+    ON links(target_stem_fold)
     """,
     """
     CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
@@ -238,6 +325,7 @@ class IndexService:
     ) -> None:
         tags = list(record.tags)
         chunks = self._chunks_for_object(record)
+        links = self._links_for_object(record)
         metadata = self._document_metadata(record)
         connection = self._require_connection()
         with connection:
@@ -248,6 +336,7 @@ class IndexService:
                 tags,
                 chunks,
                 metadata,
+                links=links,
                 mtime_ns=mtime_ns,
                 size=size,
             )
@@ -279,6 +368,7 @@ class IndexService:
                     seen_citekeys.add(record.citekey)
                 tags = list(record.tags)
                 chunks = self._chunks_for_object(record)
+                links = self._links_for_object(record)
                 metadata = self._document_metadata(record)
                 seen_ids.add(record.id)
                 self._upsert_object(
@@ -288,6 +378,7 @@ class IndexService:
                     tags,
                     chunks,
                     metadata,
+                    links=links,
                     mtime_ns=mtime_ns,
                     size=size,
                     clear_existing=False,
@@ -688,10 +779,248 @@ class IndexService:
             parts.append(f'"{escaped}"')
         return " ".join(parts)
 
+    def get_outgoing_links(
+        self,
+        document_id: str,
+        *,
+        object_types: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+        connection = self._require_connection()
+        raw_links = connection.execute(
+            """
+            SELECT target_ref, target_stem, target_path, section_name
+            FROM links
+            WHERE source_id = ?
+            ORDER BY rowid ASC
+            """,
+            (document_id,),
+        ).fetchall()
+        if not raw_links:
+            return ([], [])
+
+        unique_stems: list[str] = []
+        seen_stems: set[str] = set()
+        for row in raw_links:
+            stem_fold = _fold_text(str(row["target_stem"]))
+            if stem_fold not in seen_stems:
+                seen_stems.add(stem_fold)
+                unique_stems.append(stem_fold)
+
+        candidates_by_stem: dict[str, list[sqlite3.Row]] = {}
+        for start in range(0, len(unique_stems), _STEM_BATCH_SIZE):
+            batch = unique_stems[start : start + _STEM_BATCH_SIZE]
+            placeholders = ", ".join(["?"] * len(batch))
+            candidate_rows = connection.execute(
+                f"""
+                SELECT id, type, title, path, stem, updated_at, mtime_ns, size
+                FROM documents
+                WHERE stem_fold IN ({placeholders})
+                """,
+                batch,
+            ).fetchall()
+            for candidate in candidate_rows:
+                candidates_by_stem.setdefault(_fold_text(str(candidate["stem"])), []).append(
+                    candidate
+                )
+
+        allowed_types = set(object_types) if object_types else None
+        resolved_by_id: dict[str, dict[str, object]] = {}
+        unresolved_by_key: dict[str, dict[str, object]] = {}
+
+        for row in raw_links:
+            target_ref = str(row["target_ref"])
+            target_stem = str(row["target_stem"])
+            target_path = str(row["target_path"])
+            section_name = str(row["section_name"])
+            resolved = _resolve_target_document(
+                target_stem,
+                target_path,
+                candidates_by_stem.get(_fold_text(target_stem), ()),
+            )
+            if resolved is not None:
+                target_id = str(resolved["id"])
+                if target_id == document_id:
+                    continue
+                target_type = str(resolved["type"])
+                if allowed_types is not None and target_type not in allowed_types:
+                    continue
+                entry = resolved_by_id.get(target_id)
+                if entry is None:
+                    resolved_by_id[target_id] = {
+                        "id": target_id,
+                        "type": target_type,
+                        "title": str(resolved["title"]),
+                        "path": str(resolved["path"]),
+                        "updated_at": str(resolved["updated_at"]),
+                        "sections": [section_name] if section_name else [],
+                        "mtime_ns": int(resolved["mtime_ns"]),
+                        "size": int(resolved["size"]),
+                    }
+                elif section_name:
+                    sections = entry["sections"]
+                    assert isinstance(sections, list)
+                    if section_name not in sections:
+                        sections.append(section_name)
+                continue
+
+            unresolved_key = _fold_text(target_ref)
+            unresolved_entry = unresolved_by_key.get(unresolved_key)
+            if unresolved_entry is None:
+                unresolved_by_key[unresolved_key] = {
+                    "target": target_ref,
+                    "sections": [section_name] if section_name else [],
+                }
+            elif section_name:
+                sections = unresolved_entry["sections"]
+                assert isinstance(sections, list)
+                if section_name not in sections:
+                    sections.append(section_name)
+
+        resolved_items = sorted(resolved_by_id.values(), key=lambda item: str(item["id"]))
+        resolved_items.sort(key=lambda item: str(item["updated_at"]), reverse=True)
+        if limit is not None:
+            resolved_items = resolved_items[:limit]
+
+        unresolved_items = sorted(
+            unresolved_by_key.values(),
+            key=lambda item: (_fold_text(str(item["target"])), _nfc(str(item["target"]))),
+        )
+        return (resolved_items, unresolved_items)
+
+    def get_incoming_links(
+        self,
+        document_id: str,
+        *,
+        object_types: Sequence[str] | None = None,
+        limit: int | None = None,
+    ) -> list[dict[str, object]]:
+        connection = self._require_connection()
+        target_row = connection.execute(
+            "SELECT id, path, stem, stem_fold FROM documents WHERE id = ?",
+            (document_id,),
+        ).fetchone()
+        if target_row is None:
+            return []
+        target_stem_fold = str(target_row["stem_fold"])
+        same_stem_docs = connection.execute(
+            "SELECT id, path, stem FROM documents WHERE stem_fold = ?",
+            (target_stem_fold,),
+        ).fetchall()
+
+        params: list[object] = [target_stem_fold, document_id]
+        type_clause = ""
+        if object_types:
+            placeholders = ", ".join(["?"] * len(object_types))
+            type_clause = f"AND d.type IN ({placeholders})"
+            params.extend(object_types)
+
+        rows = connection.execute(
+            f"""
+            SELECT
+                l.source_id,
+                l.target_stem,
+                l.target_path,
+                l.section_name,
+                d.type,
+                d.title,
+                d.path,
+                d.updated_at,
+                d.mtime_ns,
+                d.size
+            FROM links l
+            JOIN documents d ON d.id = l.source_id
+            WHERE l.target_stem_fold = ?
+              AND l.source_id != ?
+              {type_clause}
+            ORDER BY d.updated_at DESC, l.source_id ASC, l.rowid ASC
+            """,
+            params,
+        ).fetchall()
+
+        incoming_by_id: dict[str, dict[str, object]] = {}
+        for row in rows:
+            resolved = _resolve_target_document(
+                str(row["target_stem"]),
+                str(row["target_path"]),
+                same_stem_docs,
+            )
+            if resolved is None or str(resolved["id"]) != document_id:
+                continue
+            source_id = str(row["source_id"])
+            section_name = str(row["section_name"])
+            entry = incoming_by_id.get(source_id)
+            if entry is None:
+                incoming_by_id[source_id] = {
+                    "id": source_id,
+                    "type": str(row["type"]),
+                    "title": str(row["title"]),
+                    "path": str(row["path"]),
+                    "updated_at": str(row["updated_at"]),
+                    "sections": [section_name] if section_name else [],
+                    "mtime_ns": int(row["mtime_ns"]),
+                    "size": int(row["size"]),
+                }
+            elif section_name:
+                sections = entry["sections"]
+                assert isinstance(sections, list)
+                if section_name not in sections:
+                    sections.append(section_name)
+
+        results = list(incoming_by_id.values())
+        if limit is not None:
+            return results[:limit]
+        return results
+
+    def get_same_stem_documents(self, document_id: str) -> list[dict[str, object]]:
+        connection = self._require_connection()
+        target_row = connection.execute(
+            "SELECT stem_fold FROM documents WHERE id = ?",
+            (document_id,),
+        ).fetchone()
+        if target_row is None:
+            return []
+        target_stem_fold = str(target_row["stem_fold"])
+        rows = connection.execute(
+            "SELECT id, path, mtime_ns, size FROM documents WHERE stem_fold = ? AND id != ?",
+            (target_stem_fold, document_id),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def live_incoming_sections_for_record(
+        self,
+        source_record: ObjectRecord,
+        target_id: str,
+    ) -> list[str]:
+        if source_record.id == target_id:
+            return []
+        connection = self._require_connection()
+        target_row = connection.execute(
+            "SELECT id, path, stem, stem_fold FROM documents WHERE id = ?",
+            (target_id,),
+        ).fetchone()
+        if target_row is None:
+            return []
+        target_stem_fold = str(target_row["stem_fold"])
+        same_stem_docs = connection.execute(
+            "SELECT id, path, stem FROM documents WHERE stem_fold = ?",
+            (target_stem_fold,),
+        ).fetchall()
+        sections: list[str] = []
+        for _, target_stem, target_path, section_name in self._links_for_object(source_record):
+            if _fold_text(target_stem) != target_stem_fold:
+                continue
+            resolved = _resolve_target_document(target_stem, target_path, same_stem_docs)
+            if resolved is not None and str(resolved["id"]) == target_id:
+                if section_name and section_name not in sections:
+                    sections.append(section_name)
+        return sections
+
     def _delete_object_rows(self, connection: sqlite3.Connection, document_id: str) -> None:
         connection.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM tags WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM embeddings WHERE document_id = ?", (document_id,))
+        connection.execute("DELETE FROM links WHERE source_id = ?", (document_id,))
 
     def _upsert_object(
         self,
@@ -702,19 +1031,22 @@ class IndexService:
         chunks: list[tuple[str, str]],
         metadata: dict[str, object],
         *,
+        links: Sequence[tuple[str, str, str, str]] = (),
         mtime_ns: int = 0,
         size: int = 0,
         clear_existing: bool = True,
     ) -> None:
         if clear_existing:
             self._delete_object_rows(connection, record.id)
+        stem = PurePosixPath(path).stem
+        stem_fold = _fold_text(stem)
         connection.execute(
             """
             INSERT INTO documents(
                 id, type, title, path, tags, updated_at,
-                normalized_title, url, citekey, status, year, mtime_ns, size
+                normalized_title, url, citekey, status, year, mtime_ns, size, stem, stem_fold
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 type = excluded.type,
                 title = excluded.title,
@@ -727,7 +1059,9 @@ class IndexService:
                 status = excluded.status,
                 year = excluded.year,
                 mtime_ns = excluded.mtime_ns,
-                size = excluded.size
+                size = excluded.size,
+                stem = excluded.stem,
+                stem_fold = excluded.stem_fold
             """,
             (
                 record.id,
@@ -743,6 +1077,8 @@ class IndexService:
                 metadata["year"],
                 mtime_ns,
                 size,
+                stem,
+                stem_fold,
             ),
         )
         if tags:
@@ -754,6 +1090,26 @@ class IndexService:
             connection.executemany(
                 "INSERT INTO chunks(document_id, section_name, content) VALUES (?, ?, ?)",
                 [(record.id, section_name, content) for section_name, content in chunks],
+            )
+        if links:
+            connection.executemany(
+                """
+                INSERT INTO links(
+                    source_id, target_ref, target_stem, target_stem_fold, target_path, section_name
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        record.id,
+                        target_ref,
+                        target_stem,
+                        _fold_text(target_stem),
+                        target_path,
+                        section_name,
+                    )
+                    for target_ref, target_stem, target_path, section_name in links
+                ],
             )
 
     def _require_connection(self) -> sqlite3.Connection:
@@ -799,6 +1155,23 @@ class IndexService:
             if content:
                 chunks.append((section_label, content))
         return chunks
+
+    def _links_for_object(self, record: ObjectRecord) -> list[tuple[str, str, str, str]]:
+        sections: list[tuple[str, str]]
+        if isinstance(record, Note):
+            sections = [("Content", record.sections.content)]
+        else:
+            sections = [
+                (section_label, getattr(record.sections, field_name))
+                for field_name, section_label in PAPER_CARD_SECTION_LABELS.items()
+            ]
+        links: list[tuple[str, str, str, str]] = []
+        for section_label, text in sections:
+            if not text.strip():
+                continue
+            for link in extract_wikilinks(text):
+                links.append((link.target_ref, link.target_stem, link.target_path, section_label))
+        return links
 
     def _collapse_results(self, rows: list[sqlite3.Row], top_k: int) -> list[SearchResult]:
         collapsed: dict[str, SearchResult] = {}

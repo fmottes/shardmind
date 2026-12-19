@@ -217,11 +217,22 @@ class IndexServiceTest(unittest.TestCase):
         self.assertEqual([item["id"] for item in objects], [note.id])
 
     def test_foreign_key_delete_cleans_related_rows(self) -> None:
-        note, path = self.runtime.vault.create_note(title="Delete rows", content="body", tags=["x"])
+        note, path = self.runtime.vault.create_note(
+            title="Delete rows",
+            content="body referencing [[some-target]]",
+            tags=["x"],
+        )
         self.runtime.index.reindex_object(note, path)
-        self.runtime.index.remove_object(note.id)
         connection = self.runtime.index.connection
         self.assertIsNotNone(connection)
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM links WHERE source_id = ?",
+                (note.id,),
+            ).fetchone()[0],
+            1,
+        )
+        self.runtime.index.remove_object(note.id)
         chunk_count = connection.execute(
             "SELECT COUNT(*) FROM chunks WHERE document_id = ?",
             (note.id,),
@@ -230,12 +241,35 @@ class IndexServiceTest(unittest.TestCase):
             "SELECT COUNT(*) FROM tags WHERE document_id = ?",
             (note.id,),
         ).fetchone()[0]
-        self.assertEqual(
-            chunk_count,
-            0,
+        link_count = connection.execute(
+            "SELECT COUNT(*) FROM links WHERE source_id = ?",
+            (note.id,),
+        ).fetchone()[0]
+        self.assertEqual(chunk_count, 0)
+        self.assertEqual(tag_count, 0)
+        self.assertEqual(link_count, 0)
+
+        # Also verify SQLite ON DELETE CASCADE directly without remove_object helper.
+        cascade_note, cascade_path = self.runtime.vault.create_note(
+            title="Cascade rows",
+            content="body referencing [[another-target]]",
+            tags=["y"],
         )
+        self.runtime.index.reindex_object(cascade_note, cascade_path)
         self.assertEqual(
-            tag_count,
+            connection.execute(
+                "SELECT COUNT(*) FROM links WHERE source_id = ?",
+                (cascade_note.id,),
+            ).fetchone()[0],
+            1,
+        )
+        with connection:
+            connection.execute("DELETE FROM documents WHERE id = ?", (cascade_note.id,))
+        self.assertEqual(
+            connection.execute(
+                "SELECT COUNT(*) FROM links WHERE source_id = ?",
+                (cascade_note.id,),
+            ).fetchone()[0],
             0,
         )
 
@@ -416,7 +450,7 @@ class IndexServiceTest(unittest.TestCase):
         try:
             self.assertIsNotNone(migrated.connection)
             version = migrated.connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 2)
+            self.assertEqual(version, 3)
             self.assertTrue(migrated.needs_rebuild)
         finally:
             migrated.close()
@@ -493,7 +527,7 @@ class IndexServiceTest(unittest.TestCase):
         try:
             self.assertIsNotNone(migrated.connection)
             version = migrated.connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 2)
+            self.assertEqual(version, 3)
             self.assertEqual(migrated.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertTrue(migrated.needs_rebuild)
             leftover = migrated.connection.execute(
@@ -544,7 +578,7 @@ class IndexServiceTest(unittest.TestCase):
         migrated = IndexService(legacy_db)
         try:
             self.assertIsNotNone(migrated.connection)
-            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 2)
+            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 3)
             self.assertEqual(migrated.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertTrue(migrated.needs_rebuild)
             leftovers = migrated.connection.execute(
@@ -767,4 +801,471 @@ class IndexServiceTest(unittest.TestCase):
         self.assertEqual(
             [row["tag"] for row in self.runtime.index.list_tag_counts()],
             ["Alpha", "alpha"],
+        )
+
+    def test_schema_v2_to_v3_auto_migration_rebuilds_links(self) -> None:
+        target, target_path = self.runtime.vault.create_note(
+            title="Target Note",
+            content="Destination",
+            relative_path="notes/inbox/target-note.md",
+        )
+        source, _ = self.runtime.vault.create_note(
+            title="Source Note",
+            content=f"Links to [[{Path(target_path).stem}]]",
+            relative_path="notes/inbox/source-note.md",
+        )
+        legacy_v2_db = self.root / "var" / "legacy-v2.sqlite3"
+        legacy_v2_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(legacy_v2_db)
+        conn.executescript(
+            """
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                path TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO documents VALUES
+                ('old-v2', 'note', 'Old', 'notes/inbox/old.md', '', '2026-01-01T00:00:00Z');
+            PRAGMA user_version = 2;
+            """
+        )
+        conn.close()
+
+        migrated = IndexService(legacy_v2_db)
+        try:
+            self.assertIsNotNone(migrated.connection)
+            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertTrue(migrated.needs_rebuild)
+            table = migrated.connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"
+            ).fetchone()
+            self.assertIsNotNone(table)
+        finally:
+            migrated.close()
+
+        # Recreate a genuine v2 schema (without links, stem, or stem_fold)
+        # and confirm build_runtime() auto-rebuilds and indexes links.
+        legacy_v2_db.unlink()
+        conn = sqlite3.connect(legacy_v2_db)
+        conn.executescript(
+            """
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                title TEXT NOT NULL,
+                path TEXT NOT NULL,
+                tags TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                normalized_title TEXT NOT NULL DEFAULT '',
+                url TEXT NOT NULL DEFAULT '',
+                citekey TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT '',
+                year INTEGER,
+                mtime_ns INTEGER NOT NULL DEFAULT 0,
+                size INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE chunks (
+                chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                document_id TEXT NOT NULL,
+                section_name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+            CREATE TABLE tags (
+                document_id TEXT NOT NULL,
+                tag TEXT NOT NULL,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+            CREATE TABLE embeddings (
+                document_id TEXT NOT NULL,
+                section_name TEXT NOT NULL,
+                vector BLOB,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+            CREATE VIRTUAL TABLE chunks_fts USING fts5(
+                document_id UNINDEXED,
+                section_name UNINDEXED,
+                content,
+                content='chunks',
+                content_rowid='chunk_id',
+                tokenize='porter unicode61'
+            );
+            CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+                INSERT INTO chunks_fts(rowid, document_id, section_name, content)
+                VALUES (new.chunk_id, new.document_id, new.section_name, new.content);
+            END;
+            CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, document_id, section_name, content)
+                VALUES ('delete', old.chunk_id, old.document_id, old.section_name, old.content);
+            END;
+            CREATE TRIGGER chunks_au AFTER UPDATE ON chunks BEGIN
+                INSERT INTO chunks_fts(chunks_fts, rowid, document_id, section_name, content)
+                VALUES ('delete', old.chunk_id, old.document_id, old.section_name, old.content);
+                INSERT INTO chunks_fts(rowid, document_id, section_name, content)
+                VALUES (new.chunk_id, new.document_id, new.section_name, new.content);
+            END;
+            INSERT INTO documents(id, type, title, path, tags, updated_at)
+            VALUES ('old-v2-2', 'note', 'Old2', 'notes/inbox/old2.md', '', '2026-01-01T00:00:00Z');
+            PRAGMA user_version = 2;
+            """
+        )
+        conn.close()
+
+        with patch.dict(
+            "os.environ",
+            {"SHARDMIND_SQLITE_PATH": str(legacy_v2_db)},
+            clear=False,
+        ):
+            rebuilt_runtime = build_runtime()
+            self.addCleanup(rebuilt_runtime.close)
+
+        self.assertFalse(rebuilt_runtime.index.needs_rebuild)
+        outgoing, unresolved = rebuilt_runtime.index.get_outgoing_links(source.id)
+        self.assertEqual([item["id"] for item in outgoing], [target.id])
+        self.assertEqual(unresolved, [])
+        incoming = rebuilt_runtime.index.get_incoming_links(target.id)
+        self.assertEqual([item["id"] for item in incoming], [source.id])
+
+    def test_required_v3_link_indexes_exist_and_are_used(self) -> None:
+        connection = self.runtime.index.connection
+        self.assertIsNotNone(connection)
+        index_names = {
+            row[0]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            ).fetchall()
+        }
+        expected = {
+            "documents_stem_fold_idx",
+            "links_source_id_idx",
+            "links_target_stem_fold_idx",
+        }
+        self.assertTrue(expected.issubset(index_names))
+
+        delete_plan = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN DELETE FROM links WHERE source_id = ?",
+                ("note-1",),
+            ).fetchall()
+        )
+        stem_explain = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM documents WHERE stem_fold IN (?, ?)",
+                ("a", "b"),
+            ).fetchall()
+        )
+        incoming_explain = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT l.source_id
+                FROM links l
+                JOIN documents d ON d.id = l.source_id
+                WHERE l.target_stem_fold = ?
+                  AND l.source_id != ?
+                """,
+                ("target", "doc-1"),
+            ).fetchall()
+        )
+        self.assertIn("links_source_id_idx", delete_plan)
+        self.assertNotIn("SCAN ", delete_plan)
+        self.assertIn("documents_stem_fold_idx", stem_explain)
+        self.assertNotIn("SCAN ", stem_explain)
+        self.assertIn("links_target_stem_fold_idx", incoming_explain)
+        self.assertNotIn("SCAN ", incoming_explain)
+
+    def test_rebuild_is_order_independent_for_links(self) -> None:
+        alpha, alpha_path = self.runtime.vault.create_note(
+            title="Alpha",
+            content="References [[beta-target]]",
+            relative_path="notes/inbox/alpha-source.md",
+        )
+        beta, beta_path = self.runtime.vault.create_note(
+            title="Beta",
+            content="Target body",
+            relative_path="notes/inbox/beta-target.md",
+        )
+        # alpha appears before beta in rebuild order
+        skipped = self.runtime.index.rebuild([(alpha, alpha_path), (beta, beta_path)])
+        self.assertEqual(skipped, [])
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(alpha.id)
+        self.assertEqual([item["id"] for item in outgoing], [beta.id])
+        self.assertEqual(unresolved, [])
+        incoming = self.runtime.index.get_incoming_links(beta.id)
+        self.assertEqual([item["id"] for item in incoming], [alpha.id])
+
+    def test_forward_link_resolves_when_target_is_created_later(self) -> None:
+        source, _ = self.runtime.vault.create_note(
+            title="Source",
+            content="Will cite [[future-note]] later.",
+            relative_path="notes/inbox/source.md",
+        )
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(source.id)
+        self.assertEqual(outgoing, [])
+        self.assertEqual(unresolved, [{"target": "future-note", "sections": ["Content"]}])
+
+        future, _ = self.runtime.vault.create_note(
+            title="Future",
+            content="Now I exist.",
+            relative_path="notes/inbox/future-note.md",
+        )
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(source.id)
+        self.assertEqual([item["id"] for item in outgoing], [future.id])
+        self.assertEqual(unresolved, [])
+        incoming = self.runtime.index.get_incoming_links(future.id)
+        self.assertEqual([item["id"] for item in incoming], [source.id])
+
+    def test_links_aggregate_sections_include_user_notes_and_ignore_metadata(self) -> None:
+        target, _ = self.runtime.vault.create_note(
+            title="Target",
+            content="body",
+            relative_path="notes/inbox/target.md",
+        )
+        paper, paper_path = self.runtime.vault.create_paper_card(
+            title="Title with [[ignored-title-link]]",
+            url="https://example.com/[[ignored-url-link]]",
+            sections={
+                "summary": "See [[target]]",
+                "related_links": "Also [[target]] and [[missing-paper]]",
+            },
+            relative_path="library/papers/paper-card.md",
+        )
+        # Add a wikilink directly in User notes on disk and reindex.
+        disk_path = self.runtime.settings.vault_path / paper_path
+        disk_path.write_text(
+            disk_path.read_text(encoding="utf-8").replace(
+                "# User notes\n", "# User notes\nUser mentions [[target]]\n"
+            ),
+            encoding="utf-8",
+        )
+        reloaded, _ = self.runtime.vault.read_paper_card(paper.id)
+        self.runtime.index.reindex_object(reloaded, paper_path)
+
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(paper.id)
+        self.assertEqual(len(outgoing), 1)
+        self.assertEqual(outgoing[0]["id"], target.id)
+        self.assertEqual(
+            outgoing[0]["sections"],
+            ["Summary", "User notes", "Related links"],
+        )
+        self.assertEqual(
+            unresolved,
+            [{"target": "missing-paper", "sections": ["Related links"]}],
+        )
+
+    def test_self_links_are_excluded(self) -> None:
+        note, _ = self.runtime.vault.create_note(
+            title="Self",
+            content="I reference [[self-ref]] and [[notes/inbox/self-ref]].",
+            relative_path="notes/inbox/self-ref.md",
+        )
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(note.id)
+        self.assertEqual(outgoing, [])
+        self.assertEqual(unresolved, [])
+        self.assertEqual(self.runtime.index.get_incoming_links(note.id), [])
+
+    def test_stem_collision_and_path_disambiguation_are_symmetric(self) -> None:
+        shallow, _ = self.runtime.vault.create_note(
+            title="Shallow",
+            content="shallow",
+            relative_path="notes/shared.md",
+        )
+        deep_exact, _ = self.runtime.vault.create_note(
+            title="Deep Exact",
+            content="deep",
+            relative_path="archive/2026/sub/Shared.md",
+        )
+        other_deep, _ = self.runtime.vault.create_note(
+            title="Other Deep",
+            content="other",
+            relative_path="notes/project/shared.md",
+        )
+        linker_stem, _ = self.runtime.vault.create_note(
+            title="Linker Stem",
+            content="[[shared]]",
+            relative_path="notes/inbox/linker-stem.md",
+        )
+        linker_case, _ = self.runtime.vault.create_note(
+            title="Linker Case",
+            content="[[Shared]]",
+            relative_path="notes/inbox/linker-case.md",
+        )
+        linker_subpath, _ = self.runtime.vault.create_note(
+            title="Linker Subpath",
+            content="[[project/shared]]",
+            relative_path="notes/inbox/linker-subpath.md",
+        )
+
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_outgoing_links(linker_stem.id)[0]],
+            [shallow.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_outgoing_links(linker_case.id)[0]],
+            [deep_exact.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_outgoing_links(linker_subpath.id)[0]],
+            [other_deep.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(shallow.id)],
+            [linker_stem.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(deep_exact.id)],
+            [linker_case.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(other_deep.id)],
+            [linker_subpath.id],
+        )
+
+    def test_link_queries_support_object_types_and_limit(self) -> None:
+        paper, _ = self.runtime.vault.create_paper_card(
+            title="Cited Paper",
+            relative_path="library/papers/cited-paper.md",
+        )
+        note_target, _ = self.runtime.vault.create_note(
+            title="Target Note",
+            content="body",
+            relative_path="notes/inbox/target-note.md",
+        )
+        hub, _ = self.runtime.vault.create_note(
+            title="Hub Note",
+            content="Cites [[cited-paper]] and mentions [[target-note]] and [[dangling]].",
+            relative_path="notes/inbox/hub.md",
+        )
+        citing_paper, _ = self.runtime.vault.create_paper_card(
+            title="Citing Paper",
+            sections={"related_links": "Follows [[cited-paper]]"},
+            relative_path="library/papers/citing-paper.md",
+        )
+
+        out_papers, unresolved = self.runtime.index.get_outgoing_links(
+            hub.id,
+            object_types=["paper-card"],
+        )
+        self.assertEqual([item["id"] for item in out_papers], [paper.id])
+        self.assertEqual(unresolved, [{"target": "dangling", "sections": ["Content"]}])
+
+        out_limited, _ = self.runtime.index.get_outgoing_links(hub.id, limit=1)
+        self.assertEqual(len(out_limited), 1)
+        self.assertEqual(out_limited[0]["id"], note_target.id)
+
+        in_notes = self.runtime.index.get_incoming_links(paper.id, object_types=["note"])
+        self.assertEqual([item["id"] for item in in_notes], [hub.id])
+        in_papers = self.runtime.index.get_incoming_links(paper.id, object_types=["paper-card"])
+        self.assertEqual([item["id"] for item in in_papers], [citing_paper.id])
+        in_limited = self.runtime.index.get_incoming_links(paper.id, limit=1)
+        self.assertEqual(len(in_limited), 1)
+
+    def test_unicode_casefold_wikilink_resolution(self) -> None:
+        cafe, _ = self.runtime.vault.create_note(
+            title="Cafe",
+            content="Espresso notes",
+            relative_path="notes/inbox/Café.md",
+        )
+        uber, _ = self.runtime.vault.create_note(
+            title="Uber",
+            content="German notes",
+            relative_path="notes/inbox/Über.md",
+        )
+        linker, _ = self.runtime.vault.create_note(
+            title="Unicode Linker",
+            content="See [[café]] and [[über]].",
+            relative_path="notes/inbox/unicode-linker.md",
+        )
+
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(linker.id)
+        self.assertEqual({item["id"] for item in outgoing}, {cafe.id, uber.id})
+        self.assertEqual(unresolved, [])
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(cafe.id)],
+            [linker.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(uber.id)],
+            [linker.id],
+        )
+
+    def test_distinct_case_links_in_same_section_resolve_both_colliding_files(self) -> None:
+        lower, _ = self.runtime.vault.create_note(
+            title="Lower Shared",
+            content="lower",
+            relative_path="notes/shared.md",
+        )
+        upper, _ = self.runtime.vault.create_note(
+            title="Upper Shared",
+            content="upper",
+            relative_path="archive/2026/sub/Shared.md",
+        )
+        both_linker, _ = self.runtime.vault.create_note(
+            title="Both Linker",
+            content="Compare [[shared]] and [[Shared]].",
+            relative_path="notes/inbox/both-linker.md",
+        )
+
+        outgoing, unresolved = self.runtime.index.get_outgoing_links(both_linker.id)
+        self.assertEqual({item["id"] for item in outgoing}, {lower.id, upper.id})
+        self.assertEqual(unresolved, [])
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(lower.id)],
+            [both_linker.id],
+        )
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(upper.id)],
+            [both_linker.id],
+        )
+
+    def test_unicode_nfc_and_nfd_wikilinks_resolve_both_directions(self) -> None:
+        cafe_nfd = "Cafe\u0301"
+        cafe_nfc = "Caf\u00e9"
+        target_nfd, _ = self.runtime.vault.create_note(
+            title="Cafe NFD",
+            content="coffee",
+            relative_path=f"notes/inbox/{cafe_nfd}.md",
+        )
+        stem_linker_nfc, _ = self.runtime.vault.create_note(
+            title="Stem Linker NFC",
+            content=f"See [[{cafe_nfc}]]",
+            relative_path="notes/inbox/stem-linker-nfc.md",
+        )
+        path_linker_nfc, _ = self.runtime.vault.create_note(
+            title="Path Linker NFC",
+            content=f"See [[notes/inbox/{cafe_nfc}]]",
+            relative_path="notes/inbox/path-linker-nfc.md",
+        )
+        target_nfc, _ = self.runtime.vault.create_note(
+            title="Uber NFC",
+            content="german",
+            relative_path="notes/inbox/\u00dcber.md",
+        )
+        linker_nfd, _ = self.runtime.vault.create_note(
+            title="Linker NFD",
+            content="See [[U\u0308ber]] and [[notes/inbox/U\u0308ber]].",
+            relative_path="notes/inbox/linker-nfd.md",
+        )
+
+        for src in (stem_linker_nfc, path_linker_nfc):
+            outgoing, unresolved = self.runtime.index.get_outgoing_links(src.id)
+            self.assertEqual([item["id"] for item in outgoing], [target_nfd.id])
+            self.assertEqual(unresolved, [])
+        self.assertEqual(
+            {item["id"] for item in self.runtime.index.get_incoming_links(target_nfd.id)},
+            {stem_linker_nfc.id, path_linker_nfc.id},
+        )
+
+        outgoing_nfd, unresolved_nfd = self.runtime.index.get_outgoing_links(linker_nfd.id)
+        self.assertEqual([item["id"] for item in outgoing_nfd], [target_nfc.id])
+        self.assertEqual(unresolved_nfd, [])
+        self.assertEqual(
+            [item["id"] for item in self.runtime.index.get_incoming_links(target_nfc.id)],
+            [linker_nfd.id],
         )

@@ -37,6 +37,8 @@ server-side LLM generation are intentionally deferred.
 - `shardmind.sync_index` incrementally synchronizes the derived index with changed, added, or
   removed vault files.
 - `shardmind.get_object` accepts either `id` or `relative_path` (mutually exclusive).
+- `shardmind.get_links` traverses resolved outgoing wikilinks, incoming backlinks/citations, and
+  unresolved outgoing wikilinks by object `id`.
 - `destination` remains supported for note creation as a backward-compatible shortcut, but it is
   mutually exclusive with `relative_path`.
 
