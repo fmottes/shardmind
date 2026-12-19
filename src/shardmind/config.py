@@ -21,9 +21,9 @@ def bundled_shared_path() -> Path:
 
 
 def resolve_shared_path(project_root: Path | None) -> Path:
-    override = os.environ.get("SHARDMIND_SHARED_PATH")
+    override = (os.environ.get("SHARDMIND_SHARED_PATH") or "").strip()
     if override:
-        return Path(override)
+        return Path(override).expanduser()
     if project_root is not None:
         repo_shared = project_root / "shared"
         if repo_shared.exists():
@@ -71,17 +71,20 @@ class Settings:
             project_root = find_project_root()
         except RuntimeError:
             project_root = None
-        vault_path = Path(os.environ.get("SHARDMIND_VAULT_PATH", default_vault_path()))
+        vault_raw = (os.environ.get("SHARDMIND_VAULT_PATH") or "").strip()
+        vault_path = Path(vault_raw).expanduser() if vault_raw else default_vault_path()
         state_dir = default_state_dir()
-        sqlite_path = Path(
-            os.environ.get(
-                "SHARDMIND_SQLITE_PATH",
-                state_dir / "shardmind.sqlite3",
-            )
+        sqlite_raw = (os.environ.get("SHARDMIND_SQLITE_PATH") or "").strip()
+        sqlite_path = (
+            Path(sqlite_raw).expanduser() if sqlite_raw else state_dir / "shardmind.sqlite3"
         )
         shared_path = resolve_shared_path(project_root)
-        default_note_destination = os.environ.get("SHARDMIND_DEFAULT_NOTE_DESTINATION", "inbox")
-        embedding_backend = os.environ.get("SHARDMIND_EMBEDDING_BACKEND", "stub")
+        default_note_destination = (
+            os.environ.get("SHARDMIND_DEFAULT_NOTE_DESTINATION") or "inbox"
+        ).strip().lower() or "inbox"
+        embedding_backend = (
+            os.environ.get("SHARDMIND_EMBEDDING_BACKEND") or "stub"
+        ).strip() or "stub"
         return cls(
             project_root=project_root,
             vault_path=vault_path,

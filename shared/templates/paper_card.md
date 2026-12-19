@@ -1,5 +1,5 @@
 ---
-id: paper-<slug>
+id: paper-<uuid-hex>
 type: paper-card
 title:
 authors: []

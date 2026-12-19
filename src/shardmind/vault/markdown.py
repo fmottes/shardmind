@@ -18,6 +18,7 @@ from shardmind.models import (
 from shardmind.paper_cards import PAPER_CARD_SECTION_HEADINGS, PAPER_CARD_SECTION_TITLES
 
 _INTEGER_RE = re.compile(r"^-?\d+$")
+_FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})")
 
 
 def parse_frontmatter(raw: str) -> dict[str, object]:
@@ -52,18 +53,32 @@ def _parse_mapping(
             index += 1
             continue
         next_index = _next_non_empty(lines, index + 1)
-        if next_index is None or _indent_level(lines[next_index]) <= indent:
+        if next_index is None:
             data[key] = ""
             index += 1
             continue
-        if lines[next_index].lstrip().startswith("- "):
-            data[key], index = _parse_list(lines, next_index, indent + 2)
+        next_indent = _indent_level(lines[next_index])
+        if next_indent == indent and lines[next_index][indent:].startswith("- "):
+            data[key], index = _parse_list(lines, next_index, indent, allow_sibling_key=True)
             continue
-        data[key], index = _parse_mapping(lines, next_index, indent + 2)
+        if next_indent <= indent:
+            data[key] = ""
+            index += 1
+            continue
+        if lines[next_index][next_indent:].startswith("- "):
+            data[key], index = _parse_list(lines, next_index, next_indent)
+            continue
+        data[key], index = _parse_mapping(lines, next_index, next_indent)
     return data, index
 
 
-def _parse_list(lines: list[str], start_index: int, indent: int) -> tuple[list[object], int]:
+def _parse_list(
+    lines: list[str],
+    start_index: int,
+    indent: int,
+    *,
+    allow_sibling_key: bool = False,
+) -> tuple[list[object], int]:
     items: list[object] = []
     index = start_index
     while index < len(lines):
@@ -73,6 +88,8 @@ def _parse_list(lines: list[str], start_index: int, indent: int) -> tuple[list[o
             continue
         current_indent = _indent_level(line)
         if current_indent < indent:
+            break
+        if allow_sibling_key and current_indent == indent and not line[indent:].startswith("- "):
             break
         if current_indent != indent or not line[indent:].startswith("- "):
             raise ValueError("Invalid list indentation in frontmatter.")
@@ -85,9 +102,12 @@ def _parse_scalar(value: str) -> object:
     stripped = value.strip()
     if stripped == "":
         return ""
-    if stripped.startswith('"') and stripped.endswith('"'):
-        return json.loads(stripped)
-    if stripped.startswith("'") and stripped.endswith("'"):
+    if len(stripped) >= 2 and stripped.startswith('"') and stripped.endswith('"'):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            return stripped
+    if len(stripped) >= 2 and stripped.startswith("'") and stripped.endswith("'"):
         return stripped[1:-1].replace("''", "'")
     lowered = stripped.lower()
     if lowered in {"true", "false"}:
@@ -120,10 +140,17 @@ def _split_inline_list(value: str) -> list[str]:
     items: list[str] = []
     current: list[str] = []
     quote: str | None = None
+    escaped = False
     for char in value:
+        if escaped:
+            current.append(char)
+            escaped = False
+            continue
         if quote is not None:
             current.append(char)
-            if char == quote:
+            if quote == '"' and char == "\\":
+                escaped = True
+            elif char == quote:
                 quote = None
             continue
         if char in {"'", '"'}:
@@ -151,10 +178,19 @@ def _indent_level(line: str) -> int:
 
 
 def _split_frontmatter(markdown_text: str) -> tuple[dict[str, object], str]:
-    if not markdown_text.startswith("---\n"):
+    normalized = markdown_text.replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.startswith("---\n"):
         raise ValueError("Markdown object is missing frontmatter.")
-    _, frontmatter_body = markdown_text.split("---\n", 1)
-    frontmatter_raw, body = frontmatter_body.split("\n---\n", 1)
+    lines = normalized.split("\n")
+    closing_index: int | None = None
+    for index in range(1, len(lines)):
+        if lines[index] == "---":
+            closing_index = index
+            break
+    if closing_index is None:
+        raise ValueError("Markdown object is missing frontmatter.")
+    frontmatter_raw = "\n".join(lines[1:closing_index])
+    body = "\n".join(lines[closing_index + 1 :])
     return parse_frontmatter(frontmatter_raw), body
 
 
@@ -163,21 +199,51 @@ def parse_note(markdown_text: str) -> Note:
     return _note_from_parts(frontmatter, body)
 
 
-def parse_sections(markdown_body: str) -> dict[str, str]:
+def parse_sections(
+    markdown_body: str,
+    *,
+    allowed_headings: set[str] | frozenset[str] | None = None,
+) -> dict[str, str]:
     sections: dict[str, str] = {}
     current_heading: str | None = None
     current_lines: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
     for raw_line in markdown_body.lstrip("\n").splitlines():
-        if raw_line.startswith("# "):
-            if current_heading is not None:
-                sections[current_heading] = "\n".join(current_lines).strip()
-            current_heading = raw_line[2:].strip()
-            current_lines = []
-        else:
+        if fence_char is not None:
             current_lines.append(raw_line)
+            if _is_closing_fence(raw_line, fence_char, fence_len):
+                fence_char = None
+                fence_len = 0
+            continue
+        fence_match = _FENCE_OPEN_RE.match(raw_line)
+        if fence_match is not None:
+            fence = fence_match.group(2)
+            if not (fence[0] == "`" and "`" in raw_line[fence_match.end() :]):
+                fence_char = fence[0]
+                fence_len = len(fence)
+                current_lines.append(raw_line)
+                continue
+        if raw_line.startswith("# "):
+            heading = raw_line[2:].strip()
+            if allowed_headings is None or heading in allowed_headings:
+                if current_heading is not None:
+                    sections[current_heading] = "\n".join(current_lines).strip()
+                current_heading = heading
+                current_lines = []
+                continue
+        current_lines.append(raw_line)
     if current_heading is not None:
         sections[current_heading] = "\n".join(current_lines).strip()
     return sections
+
+
+def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
+    stripped_leading = line.lstrip(" ")
+    if len(line) - len(stripped_leading) > 3:
+        return False
+    stripped = stripped_leading.rstrip()
+    return len(stripped) >= fence_len and set(stripped) == {fence_char}
 
 
 def parse_paper_card(markdown_text: str) -> PaperCard:
@@ -194,22 +260,25 @@ def parse_object(markdown_text: str) -> ObjectRecord:
 
 
 def _note_from_parts(frontmatter: dict[str, object], body: str) -> Note:
-    heading = "# Content\n"
     content = body.lstrip("\n")
-    if content.startswith(heading):
-        content = content[len(heading) :]
+    if content == "# Content":
+        content = ""
+    elif content.startswith("# Content\n"):
+        content = content[len("# Content\n") :]
     content = content.lstrip("\n").rstrip()
     provenance = frontmatter.get("provenance") or {}
     if not isinstance(provenance, dict):
         provenance = {}
     return Note(
-        id=str(frontmatter.get("id", "")),
-        type=str(frontmatter.get("type", "note")),
-        title=str(frontmatter.get("title", "")),
+        id=_coerce_optional_string(frontmatter.get("id")),
+        type=_coerce_optional_string(frontmatter.get("type")),
+        title=_coerce_optional_string(frontmatter.get("title")),
         tags=_coerce_list_of_strings(frontmatter.get("tags")),
-        provenance=NoteProvenance(created_from=str(provenance.get("created_from", ""))),
-        created_at=str(frontmatter.get("created_at", "")),
-        updated_at=str(frontmatter.get("updated_at", "")),
+        provenance=NoteProvenance(
+            created_from=_coerce_optional_string(provenance.get("created_from"))
+        ),
+        created_at=_coerce_optional_string(frontmatter.get("created_at")),
+        updated_at=_coerce_optional_string(frontmatter.get("updated_at")),
         sections=NoteSections(content=content),
     )
 
@@ -218,7 +287,7 @@ def _paper_card_from_parts(frontmatter: dict[str, object], body: str) -> PaperCa
     provenance = frontmatter.get("provenance") or {}
     if not isinstance(provenance, dict):
         provenance = {}
-    raw_sections = parse_sections(body)
+    raw_sections = parse_sections(body, allowed_headings=set(PAPER_CARD_SECTION_HEADINGS))
     sections = PaperCardSections(
         **{
             field_name: raw_sections.get(heading, "")
@@ -227,23 +296,23 @@ def _paper_card_from_parts(frontmatter: dict[str, object], body: str) -> PaperCa
     )
     year = frontmatter.get("year")
     return PaperCard(
-        id=str(frontmatter.get("id", "")),
-        type=str(frontmatter.get("type", "paper-card")),
-        title=str(frontmatter.get("title", "")),
+        id=_coerce_optional_string(frontmatter.get("id")),
+        type=_coerce_optional_string(frontmatter.get("type")),
+        title=_coerce_optional_string(frontmatter.get("title")),
         authors=_coerce_list_of_strings(frontmatter.get("authors")),
-        year=year if isinstance(year, int) else None,
+        year=year if isinstance(year, int) and not isinstance(year, bool) else None,
         source=_coerce_optional_string(frontmatter.get("source")),
         url=_coerce_optional_string(frontmatter.get("url")),
         citekey=_coerce_optional_string(frontmatter.get("citekey")),
         tags=_coerce_list_of_strings(frontmatter.get("tags")),
-        status=str(frontmatter.get("status", "unread")),
+        status=_coerce_optional_string(frontmatter.get("status")) or "unread",
         provenance=PaperCardProvenance(
-            created_from=str(provenance.get("created_from", "")),
-            source_type=str(provenance.get("source_type", "")),
-            source_ref=str(provenance.get("source_ref", "")),
+            created_from=_coerce_optional_string(provenance.get("created_from")),
+            source_type=_coerce_optional_string(provenance.get("source_type")),
+            source_ref=_coerce_optional_string(provenance.get("source_ref")),
         ),
-        created_at=str(frontmatter.get("created_at", "")),
-        updated_at=str(frontmatter.get("updated_at", "")),
+        created_at=_coerce_optional_string(frontmatter.get("created_at")),
+        updated_at=_coerce_optional_string(frontmatter.get("updated_at")),
         sections=sections,
     )
 
@@ -336,5 +405,5 @@ def _format_frontmatter_value(value: object) -> str:
     if isinstance(value, int):
         return str(value)
     if isinstance(value, list):
-        return json.dumps(value, ensure_ascii=True)
-    return json.dumps(str(value), ensure_ascii=True)
+        return json.dumps(value, ensure_ascii=False)
+    return json.dumps(str(value), ensure_ascii=False)

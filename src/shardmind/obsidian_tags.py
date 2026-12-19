@@ -22,7 +22,7 @@ def normalize_and_validate_tag(raw: str) -> str:
             raise InvalidInputError(
                 f"Tag {raw!r} must not contain spaces; use kebab-case or underscores."
             )
-    if " " in tag:
+    if any(c.isspace() for c in tag):
         raise InvalidInputError(
             f"Tag {raw!r} must not contain spaces; use kebab-case or underscores."
         )
@@ -35,13 +35,6 @@ def normalize_and_validate_tag(raw: str) -> str:
     segments = tag.split("/")
     if "" in segments:
         raise InvalidInputError(f"Tag {raw!r} must not have empty nested segments.")
-    for segment in segments:
-        if not segment:
-            raise InvalidInputError(f"Tag {raw!r} must not have empty nested segments.")
-        if any(c not in _ALLOWED_IN_SEGMENT for c in segment):
-            raise InvalidInputError(
-                f"Tag {raw!r} nested segments may only contain letters, numbers, _, and -."
-            )
     compact = tag.replace("/", "")
     if compact and all(c in string.digits for c in compact):
         raise InvalidInputError(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
@@ -13,6 +14,8 @@ from jsonschema import Draft202012Validator
 
 from shardmind.errors import SchemaValidationError
 from shardmind.models import Note, PaperCard
+
+_URI_SCHEME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*$")
 
 
 class SchemaStore:
@@ -55,7 +58,7 @@ class SchemaStore:
             raise SchemaValidationError(f"{prefix}{first.message}")
 
     def _validate_datetime(self, field_name: str, value: str) -> None:
-        candidate = value.replace("Z", "+00:00")
+        candidate = f"{value[:-1]}+00:00" if value.endswith("Z") else value
         try:
             parsed = datetime.fromisoformat(candidate)
         except ValueError as exc:
@@ -68,8 +71,10 @@ class SchemaStore:
     def _validate_optional_uri(self, field_name: str, value: str) -> None:
         if value == "":
             return
-        parsed = urlparse(value)
-        if not parsed.scheme:
+        if any(ch.isspace() for ch in value):
             raise SchemaValidationError(f"{field_name} must be a valid URI.")
-        if parsed.scheme in {"http", "https"} and not parsed.netloc:
+        parsed = urlparse(value)
+        if not _URI_SCHEME_RE.fullmatch(parsed.scheme):
+            raise SchemaValidationError(f"{field_name} must be a valid URI.")
+        if parsed.scheme.lower() in {"http", "https"} and not parsed.netloc:
             raise SchemaValidationError(f"{field_name} must be a valid URI.")

@@ -1,5 +1,5 @@
 ---
-id: note-<slug>
+id: note-<uuid-hex>
 type: note
 title:
 tags: []
