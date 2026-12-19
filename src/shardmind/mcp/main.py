@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 from pydantic import ConfigDict
 
 from shardmind.bootstrap import build_runtime
@@ -38,7 +39,13 @@ def register_tools(server: FastMCP, tools: KnowledgeTools) -> FastMCP:
     """Register the current MCP tool surface onto a FastMCP server."""
     for spec in iter_tool_specs(KnowledgeTools):
         method = getattr(tools, spec.method_name)
-        server.tool(name=spec.exported_name)(method)
+        annotations = ToolAnnotations(
+            readOnlyHint=spec.read_only,
+            destructiveHint=spec.destructive,
+            idempotentHint=spec.idempotent,
+            openWorldHint=spec.open_world,
+        )
+        server.tool(name=spec.exported_name, annotations=annotations)(method)
         _apply_strict_arg_model_config(server, spec.exported_name)
     return server
 

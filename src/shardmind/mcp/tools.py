@@ -6,12 +6,18 @@ import logging
 from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
-from pydantic import Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from shardmind.errors import InternalError, InvalidInputError, ShardMindError
 from shardmind.index.service import IndexService
 from shardmind.mcp.registry import invoke_registered_tool, tool_spec
-from shardmind.models import SearchResult, path_reference_fields, titled_fields
+from shardmind.models import (
+    ObjectRecord,
+    PaperCard,
+    SearchResult,
+    path_reference_fields,
+    titled_fields,
+)
 from shardmind.vault.service import VaultService
 
 WIKILINK_GUIDANCE = (
@@ -35,7 +41,7 @@ NOTE_CONTENT_GUIDANCE = (
 )
 TAG_CREATION_GUIDANCE = (
     "Prefer existing tags and existing casing when known instead of inventing near-duplicate "
-    "spellings. If you need to inspect the current tag vocabulary first, call shardmind.list_tags."
+    "spellings. If you need to inspect the current tag vocabulary first, call shardmind_list_tags."
 )
 PAPER_CARD_SECTION_PATCH_GUIDANCE = (
     "Section patch object keyed by any of: summary, main_claims, why_relevant, limitations, "
@@ -56,9 +62,9 @@ PAPER_CARD_CREATE_SECTIONS_GUIDANCE = (
     "Claims inside sections.notes. " + PAPER_CARD_SECTION_PATCH_GUIDANCE
 )
 PAPER_CARD_METADATA_PATCH_GUIDANCE = (
-    "Metadata patch object using: authors (list[str]), year (int or null), source (str), "
-    "url (str), citekey (str), tags (list[str]), status (str). If citekey is provided, use "
-    "lowercase authorYearTitleword format such as mottes2026gradient."
+    "Metadata patch object using: title (str), authors (list[str]), year (int or null), "
+    "source (str), url (str), citekey (str), tags (list[str]), status (str). If citekey is "
+    "provided, use lowercase authorYearTitleword format such as mottes2026gradient."
 )
 NOTE_SECTION_PATCH_GUIDANCE = (
     "Section patch object for notes. Supported key: content. Use this to replace or seed the "
@@ -73,13 +79,119 @@ EDIT_MODE_GUIDANCE = (
 )
 LOGGER = logging.getLogger(__name__)
 
+PaperStatus = Literal["unread", "queued", "reading", "reviewed", "archived"]
+
+
+def _reject_bool_int(value: Any) -> Any:
+    if isinstance(value, bool):
+        raise ValueError("Expected an integer, not a boolean.")
+    return value
+
+
+StrictInt = Annotated[int, BeforeValidator(_reject_bool_int)]
+
+
+class PaperCardSectionsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    summary: str = Field(
+        default="",
+        description="High-level takeaway in 2-4 sentences.",
+    )
+    main_claims: str = Field(
+        default="",
+        description="Distinct core claims or findings.",
+    )
+    why_relevant: str = Field(
+        default="",
+        description="Why this paper matters to your work.",
+    )
+    limitations: str = Field(
+        default="",
+        description="Known caveats or missing evidence.",
+    )
+    notes: str = Field(
+        default="",
+        description="Raw source capture only (abstract text, excerpts, bibliographic scraps).",
+    )
+    related_links: str = Field(
+        default="",
+        description="Obsidian wikilinks or related URLs.",
+    )
+
+
+class PaperCardMetadataPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(
+        default="",
+        description="Canonical published paper title.",
+    )
+    authors: list[str] = Field(
+        default_factory=list,
+        description="Ordered author list preserving publication order.",
+    )
+    year: int | None = Field(
+        default=None,
+        description="Publication year as a four-digit integer, or null to clear.",
+    )
+    source: str = Field(
+        default="",
+        description="Source label such as arxiv, doi, conference, or journal.",
+    )
+    url: str = Field(
+        default="",
+        description="Canonical URL (publisher, DOI resolver, or stable preprint URL).",
+    )
+    citekey: str = Field(
+        default="",
+        description="Lowercase authorYearTitleword citekey such as mottes2026gradient.",
+    )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Replacement tag list. Cannot be combined with add_tags or remove_tags.",
+    )
+    status: PaperStatus = Field(
+        default="unread",
+        description="Reading status: unread, queued, reading, reviewed, or archived.",
+    )
+
+    @field_validator("year", mode="before")
+    @classmethod
+    def _reject_bool_year(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("year must be an integer or null, not a boolean.")
+        return value
+
+
+class NoteSectionsPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    content: str = Field(
+        default="",
+        description="Main note body for the # Content section.",
+    )
+
+
+class NoteMetadataPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(
+        default="",
+        description="Note title.",
+    )
+    tags: list[str] = Field(
+        default_factory=list,
+        description="Replacement tag list. Cannot be combined with add_tags or remove_tags.",
+    )
+
 
 class KnowledgeTools:
     def __init__(self, vault: VaultService, index: IndexService):
         self.vault = vault
         self.index = index
 
-    @tool_spec("shardmind_create_note", "shardmind.create_note")
+    @tool_spec("shardmind_create_note", "shardmind.create_note", open_world=False)
     def create_note(
         self,
         content: Annotated[str, Field(description=NOTE_CONTENT_GUIDANCE)],
@@ -141,12 +253,17 @@ class KnowledgeTools:
                     "path": path,
                     "note_title": note.title,
                     "created_at": note.created_at,
+                    **path_reference_fields(path),
                 },
             }
 
         return self._execute_tool("shardmind.create_note", run)
 
-    @tool_spec("shardmind_create_paper_card", "shardmind.create_paper_card")
+    @tool_spec(
+        "shardmind_create_paper_card",
+        "shardmind.create_paper_card",
+        open_world=False,
+    )
     def create_paper_card(
         self,
         title: Annotated[
@@ -168,7 +285,7 @@ class KnowledgeTools:
             ),
         ] = None,
         year: Annotated[
-            int | None,
+            StrictInt | None,
             Field(description="Optional publication year as a four-digit integer."),
         ] = None,
         source: Annotated[
@@ -193,7 +310,7 @@ class KnowledgeTools:
             ),
         ] = None,
         sections: Annotated[
-            dict[str, str] | None,
+            PaperCardSectionsPatch | None,
             Field(description=PAPER_CARD_CREATE_SECTIONS_GUIDANCE),
         ] = None,
         tags: Annotated[
@@ -206,7 +323,7 @@ class KnowledgeTools:
             ),
         ] = None,
         status: Annotated[
-            str | None,
+            PaperStatus | None,
             Field(
                 description=(
                     "Optional reading status such as unread, queued, reading, reviewed, "
@@ -252,12 +369,13 @@ class KnowledgeTools:
                     "paper_title": paper_card.title,
                     "created_at": paper_card.created_at,
                     "duplicate_of": None,
+                    **path_reference_fields(path),
                 },
             }
 
         return self._execute_tool("shardmind.create_paper_card", run)
 
-    @tool_spec("shardmind_append_to_note", "shardmind.append_to_note")
+    @tool_spec("shardmind_append_to_note", "shardmind.append_to_note", open_world=False)
     def append_to_note(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
@@ -297,22 +415,42 @@ class KnowledgeTools:
                     "type": note.type,
                     "path": path,
                     "updated_at": note.updated_at,
+                    **titled_fields(note.type, note.title),
+                    **path_reference_fields(path),
                 },
             }
 
         return self._execute_tool("shardmind.append_to_note", run)
 
-    @tool_spec("shardmind_edit_note", "shardmind.edit_note")
+    @tool_spec("shardmind_edit_note", "shardmind.edit_note", open_world=False)
     def edit_note(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
         sections: Annotated[
-            dict[str, str] | None,
+            NoteSectionsPatch | None,
             Field(description=NOTE_SECTION_PATCH_GUIDANCE),
         ] = None,
         metadata: Annotated[
-            dict[str, object] | None,
+            NoteMetadataPatch | None,
             Field(description=NOTE_METADATA_PATCH_GUIDANCE),
+        ] = None,
+        add_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional tags to add incrementally without replacing existing tags. "
+                    f"Cannot be combined with metadata.tags. {TAG_CREATION_GUIDANCE}"
+                )
+            ),
+        ] = None,
+        remove_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional tags to remove incrementally without replacing remaining tags. "
+                    "Cannot be combined with metadata.tags."
+                )
+            ),
         ] = None,
         mode: Annotated[
             Literal["fill-empty", "refresh"] | None,
@@ -326,13 +464,19 @@ class KnowledgeTools:
             next_mode = mode or "refresh"
             next_sections = self._optional_dict(sections, "sections")
             next_metadata = self._optional_dict(metadata, "metadata")
-            if not next_sections and not next_metadata:
-                raise InvalidInputError("At least one of sections or metadata must be provided.")
-            note, path = self.vault.update_note(
-                id,
-                sections=next_sections,
-                metadata=next_metadata,
-                mode=next_mode,
+            if not next_sections and not next_metadata and not add_tags and not remove_tags:
+                raise InvalidInputError(
+                    "At least one of sections, metadata, add_tags, or remove_tags must be provided."
+                )
+            note, path, changed, updated_fields, skipped_fields = (
+                self.vault.update_note_with_report(
+                    id,
+                    sections=next_sections,
+                    metadata=next_metadata,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                    mode=next_mode,
+                )
             )
             return {
                 "ok": True,
@@ -342,22 +486,45 @@ class KnowledgeTools:
                     "path": path,
                     "updated_at": note.updated_at,
                     "mode": next_mode,
+                    "changed": changed,
+                    "updated_fields": updated_fields,
+                    "skipped_fields": skipped_fields,
+                    **titled_fields(note.type, note.title),
+                    **path_reference_fields(path),
                 },
             }
 
         return self._execute_tool("shardmind.edit_note", run)
 
-    @tool_spec("shardmind_edit_paper_card", "shardmind.edit_paper_card")
+    @tool_spec("shardmind_edit_paper_card", "shardmind.edit_paper_card", open_world=False)
     def edit_paper_card(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
         sections: Annotated[
-            dict[str, str] | None,
+            PaperCardSectionsPatch | None,
             Field(description=PAPER_CARD_SECTION_PATCH_GUIDANCE),
         ] = None,
         metadata: Annotated[
-            dict[str, object] | None,
+            PaperCardMetadataPatch | None,
             Field(description=PAPER_CARD_METADATA_PATCH_GUIDANCE),
+        ] = None,
+        add_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional tags to add incrementally without replacing existing tags. "
+                    f"Cannot be combined with metadata.tags. {TAG_CREATION_GUIDANCE}"
+                )
+            ),
+        ] = None,
+        remove_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Optional tags to remove incrementally without replacing remaining tags. "
+                    "Cannot be combined with metadata.tags."
+                )
+            ),
         ] = None,
         mode: Annotated[
             Literal["fill-empty", "refresh"] | None,
@@ -371,13 +538,19 @@ class KnowledgeTools:
             next_mode = mode or "fill-empty"
             next_sections = self._optional_dict(sections, "sections")
             next_metadata = self._optional_dict(metadata, "metadata")
-            if not next_sections and not next_metadata:
-                raise InvalidInputError("At least one of sections or metadata must be provided.")
-            paper_card, path = self.vault.update_paper_card_sections(
-                id,
-                sections=next_sections,
-                metadata=next_metadata,
-                mode=next_mode,
+            if not next_sections and not next_metadata and not add_tags and not remove_tags:
+                raise InvalidInputError(
+                    "At least one of sections, metadata, add_tags, or remove_tags must be provided."
+                )
+            paper_card, path, changed, updated_fields, skipped_fields = (
+                self.vault.update_paper_card_with_report(
+                    id,
+                    sections=next_sections,
+                    metadata=next_metadata,
+                    add_tags=add_tags,
+                    remove_tags=remove_tags,
+                    mode=next_mode,
+                )
             )
             return {
                 "ok": True,
@@ -387,24 +560,47 @@ class KnowledgeTools:
                     "path": path,
                     "updated_at": paper_card.updated_at,
                     "mode": next_mode,
+                    "changed": changed,
+                    "updated_fields": updated_fields,
+                    "skipped_fields": skipped_fields,
+                    **titled_fields(paper_card.type, paper_card.title),
+                    **path_reference_fields(path),
                 },
             }
 
         return self._execute_tool("shardmind.edit_paper_card", run)
 
-    @tool_spec("shardmind_get_object", "shardmind.get_object")
+    @tool_spec(
+        "shardmind_get_object",
+        "shardmind.get_object",
+        read_only=True,
+        open_world=False,
+    )
     def get_object(
         self,
-        id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
+        id: Annotated[str | None, Field(description=OBJECT_ID_GUIDANCE)] = None,  # noqa: A002
+        relative_path: Annotated[
+            str | None,
+            Field(description=OBJECT_PATH_GUIDANCE),
+        ] = None,
     ) -> dict[str, object]:
+        """Fetch a single note or paper card by id or vault-relative path."""
+
         def run() -> dict[str, object]:
-            self._require_non_empty_string(id, "id")
-            record, path = self.vault.read_object(id)
+            if (id is None) == (relative_path is None):
+                raise InvalidInputError("Provide exactly one of 'id' or 'relative_path'.")
+            if id is not None:
+                self._require_non_empty_string(id, "id")
+                record, path = self.vault.read_object(id)
+            else:
+                assert relative_path is not None
+                self._require_non_empty_string(relative_path, "relative_path")
+                record, path = self.vault.read_object_by_path(relative_path)
             return {"ok": True, "result": record.to_document(path)}
 
         return self._execute_tool("shardmind.get_object", run)
 
-    @tool_spec("shardmind_move_object", "shardmind.move_object")
+    @tool_spec("shardmind_move_object", "shardmind.move_object", open_world=False)
     def move_object(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
@@ -437,7 +633,12 @@ class KnowledgeTools:
 
         return self._execute_tool("shardmind.move_object", run)
 
-    @tool_spec("shardmind_delete_object", "shardmind.delete_object")
+    @tool_spec(
+        "shardmind_delete_object",
+        "shardmind.delete_object",
+        destructive=True,
+        open_world=False,
+    )
     def delete_object(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
@@ -461,25 +662,50 @@ class KnowledgeTools:
 
         return self._execute_tool("shardmind.delete_object", run)
 
-    @tool_spec("shardmind_reindex_all", "shardmind.reindex_all")
+    @tool_spec(
+        "shardmind_reindex_all",
+        "shardmind.reindex_all",
+        idempotent=True,
+        open_world=False,
+    )
     def reindex_all(self) -> dict[str, object]:
         """Rebuild the derived SQLite index from the current vault contents."""
 
         def run() -> dict[str, object]:
-            records, skipped_paths = self.vault.list_indexable_objects()
-            self.index.rebuild(records)
+            records, skipped_paths = self.vault.list_indexable_objects_with_stats()
+            duplicate_paths = self.index.rebuild(records)
+            all_skipped = [*skipped_paths, *duplicate_paths]
             return {
                 "ok": True,
                 "result": {
-                    "indexed_count": len(records),
-                    "skipped_paths": skipped_paths,
-                    "skipped_count": len(skipped_paths),
+                    "indexed_count": len(records) - len(duplicate_paths),
+                    "skipped_paths": all_skipped,
+                    "skipped_count": len(all_skipped),
                 },
             }
 
         return self._execute_tool("shardmind.reindex_all", run)
 
-    @tool_spec("shardmind_list_objects", "shardmind.list_objects")
+    @tool_spec(
+        "shardmind_sync_index",
+        "shardmind.sync_index",
+        idempotent=True,
+        open_world=False,
+    )
+    def sync_index(self) -> dict[str, object]:
+        """Incrementally synchronize the derived SQLite index with changed vault files."""
+
+        def run() -> dict[str, object]:
+            return {"ok": True, "result": self.vault.sync_index()}
+
+        return self._execute_tool("shardmind.sync_index", run)
+
+    @tool_spec(
+        "shardmind_list_objects",
+        "shardmind.list_objects",
+        read_only=True,
+        open_world=False,
+    )
     def list_objects(
         self,
         object_type: Annotated[
@@ -493,21 +719,53 @@ class KnowledgeTools:
             ),
         ] = None,
         limit: Annotated[
-            int,
+            StrictInt,
             Field(ge=1, le=200, description="Maximum number of objects to return."),
         ] = 50,
+        offset: Annotated[
+            StrictInt,
+            Field(ge=0, description="Number of matching objects to skip for pagination."),
+        ] = 0,
+        status: Annotated[
+            PaperStatus | None,
+            Field(description="Optional paper-card reading status filter."),
+        ] = None,
+        year: Annotated[
+            StrictInt | None,
+            Field(description="Optional exact publication year filter."),
+        ] = None,
+        year_min: Annotated[
+            StrictInt | None,
+            Field(description="Optional minimum publication year filter (inclusive)."),
+        ] = None,
+        year_max: Annotated[
+            StrictInt | None,
+            Field(description="Optional maximum publication year filter (inclusive)."),
+        ] = None,
     ) -> dict[str, object]:
+        """List indexed notes and paper cards with optional type, path, and metadata filters."""
+
         def run() -> dict[str, object]:
             objects = self._list_live_objects(
                 object_type=object_type,
                 path_scope=path_scope,
                 limit=limit,
+                offset=offset,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
             )
             return {"ok": True, "result": {"objects": objects}}
 
         return self._execute_tool("shardmind.list_objects", run)
 
-    @tool_spec("shardmind_list_tags", "shardmind.list_tags")
+    @tool_spec(
+        "shardmind_list_tags",
+        "shardmind.list_tags",
+        read_only=True,
+        open_world=False,
+    )
     def list_tags(
         self,
         object_type: Annotated[
@@ -524,7 +782,7 @@ class KnowledgeTools:
             ),
         ] = None,
         limit: Annotated[
-            int,
+            StrictInt,
             Field(
                 ge=1,
                 le=200,
@@ -532,17 +790,24 @@ class KnowledgeTools:
             ),
         ] = 200,
     ) -> dict[str, object]:
+        """List distinct tags and per-tag document counts from the live index."""
+
         def run() -> dict[str, object]:
-            tags = self._list_live_tags(
+            tags, tag_counts = self._list_live_tags(
                 object_type=object_type,
                 path_scope=path_scope,
                 limit=limit,
             )
-            return {"ok": True, "result": {"tags": tags}}
+            return {"ok": True, "result": {"tags": tags, "tag_counts": tag_counts}}
 
         return self._execute_tool("shardmind.list_tags", run)
 
-    @tool_spec("shardmind_search", "shardmind.search")
+    @tool_spec(
+        "shardmind_search",
+        "shardmind.search",
+        read_only=True,
+        open_world=False,
+    )
     def search(
         self,
         query: Annotated[
@@ -558,7 +823,7 @@ class KnowledgeTools:
             Field(description="Optional path prefix filter."),
         ] = None,
         top_k: Annotated[
-            int,
+            StrictInt,
             Field(ge=1, le=50, description="Maximum number of ranked results to return."),
         ] = 10,
         tags: Annotated[
@@ -567,7 +832,29 @@ class KnowledgeTools:
                 description=("Optional tag filter; only objects matching these tags are returned.")
             ),
         ] = None,
+        status: Annotated[
+            PaperStatus | None,
+            Field(description="Optional paper-card reading status filter."),
+        ] = None,
+        year: Annotated[
+            StrictInt | None,
+            Field(description="Optional exact publication year filter."),
+        ] = None,
+        year_min: Annotated[
+            StrictInt | None,
+            Field(description="Optional minimum publication year filter (inclusive)."),
+        ] = None,
+        year_max: Annotated[
+            StrictInt | None,
+            Field(description="Optional maximum publication year filter (inclusive)."),
+        ] = None,
+        offset: Annotated[
+            StrictInt,
+            Field(ge=0, description="Number of ranked results to skip for pagination."),
+        ] = 0,
     ) -> dict[str, object]:
+        """Run lexical search over indexed notes and paper cards with optional filters."""
+
         def run() -> dict[str, object]:
             self._require_non_empty_string(query, "query")
             results = self._search_live_results(
@@ -576,6 +863,11 @@ class KnowledgeTools:
                 path_scope=path_scope,
                 top_k=top_k,
                 tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                offset=offset,
             )
             return {
                 "ok": True,
@@ -614,9 +906,64 @@ class KnowledgeTools:
     def _optional_dict(self, value: object, field_name: str) -> dict[str, Any]:
         if value is None:
             return {}
-        if not isinstance(value, dict):
-            raise InvalidInputError(f"{field_name} must be an object.")
-        return value
+        if isinstance(value, BaseModel):
+            return value.model_dump(exclude_unset=True)
+        if isinstance(value, dict):
+            return value
+        raise InvalidInputError(f"{field_name} must be an object.")
+
+    def _matches_path_scope(self, path: str, path_scope: str | None) -> bool:
+        if not path_scope:
+            return True
+        normalized = path_scope.strip().rstrip("/")
+        if not normalized:
+            return True
+        return path == normalized or path.startswith(f"{normalized}/")
+
+    def _matches_paper_filters(
+        self,
+        record: ObjectRecord,
+        *,
+        status: str | None,
+        year: int | None,
+        year_min: int | None,
+        year_max: int | None,
+    ) -> bool:
+        if status is None and year is None and year_min is None and year_max is None:
+            return True
+        if not isinstance(record, PaperCard):
+            return False
+        if status is not None and record.status != status:
+            return False
+        if year is not None and record.year != year:
+            return False
+        if year_min is not None and (record.year is None or record.year < year_min):
+            return False
+        if year_max is not None and (record.year is None or record.year > year_max):
+            return False
+        return True
+
+    def _reconcile_with_cache(
+        self,
+        doc_id: str,
+        doc_path: str,
+        mtime_ns: int,
+        size: int,
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None],
+    ) -> tuple[str, tuple[ObjectRecord, str] | None]:
+        def get_scan_cache() -> dict[str, tuple[ObjectRecord, str]]:
+            if scan_cache_holder[0] is None:
+                scan_cache_holder[0] = self.vault.build_vault_id_map()
+            return scan_cache_holder[0]
+
+        return self.vault.reconcile_index_entry_fast(
+            doc_id,
+            doc_path,
+            mtime_ns,
+            size,
+            scan_cache=scan_cache_holder[0],
+            scan_cache_loader=get_scan_cache,
+        )
 
     def _list_live_objects(
         self,
@@ -624,24 +971,77 @@ class KnowledgeTools:
         object_type: Literal["note", "paper-card"] | None,
         path_scope: str | None,
         limit: int,
+        offset: int = 0,
+        status: PaperStatus | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
     ) -> list[dict[str, object]]:
-        while True:
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None] = [None]
+        reindexed_ids: set[str] = set()
+        live_objects: list[dict[str, object]] = []
+        for _ in range(64):
             stale_found = False
-            live_objects: list[dict[str, object]] = []
+            live_objects = []
             indexed_objects = self.index.list_objects(
                 object_type=object_type,
                 path_scope=path_scope,
                 limit=limit,
+                offset=offset,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
             )
             for candidate in indexed_objects:
-                resolved = self.vault.reconcile_index_entry(
-                    str(candidate["id"]),
-                    str(candidate["path"]),
+                doc_id = str(candidate["id"])
+                doc_path = str(candidate["path"])
+                raw_mtime = candidate.get("mtime_ns")
+                raw_size = candidate.get("size")
+                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
+                size = raw_size if isinstance(raw_size, int) else 0
+                status_tag, resolved = self._reconcile_with_cache(
+                    doc_id,
+                    doc_path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
                 )
-                if resolved is None:
+                if status_tag == "deleted":
                     stale_found = True
                     continue
+                if status_tag == "fresh":
+                    obj_type = str(candidate["type"])
+                    title = str(candidate["title"])
+                    live_objects.append(
+                        {
+                            "id": doc_id,
+                            "type": obj_type,
+                            "path": doc_path,
+                            "updated_at": str(candidate["updated_at"]),
+                            **titled_fields(obj_type, title),
+                            **path_reference_fields(doc_path),
+                        }
+                    )
+                    continue
+                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
+                    reindexed_ids.add(doc_id)
+                    stale_found = True
+                    continue
+                assert resolved is not None
                 record, path = resolved
+                if (
+                    (object_type is not None and record.type != object_type)
+                    or not self._matches_path_scope(path, path_scope)
+                    or not self._matches_paper_filters(
+                        record,
+                        status=status,
+                        year=year,
+                        year_min=year_min,
+                        year_max=year_max,
+                    )
+                ):
+                    continue
                 live_objects.append(
                     {
                         "id": record.id,
@@ -652,8 +1052,9 @@ class KnowledgeTools:
                         **path_reference_fields(path),
                     }
                 )
-            if len(live_objects) >= limit or not stale_found:
+            if not stale_found:
                 return live_objects[:limit]
+        return live_objects[:limit]
 
     def _search_live_results(
         self,
@@ -663,29 +1064,76 @@ class KnowledgeTools:
         path_scope: str | None,
         top_k: int,
         tags: list[str] | None,
+        status: PaperStatus | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        offset: int = 0,
     ) -> list[SearchResult]:
-        while True:
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None] = [None]
+        requested_tags = [tag.casefold() for tag in (tags or [])]
+        reindexed_ids: set[str] = set()
+        live_results: list[SearchResult] = []
+        for _ in range(64):
             stale_found = False
-            live_results: list[SearchResult] = []
+            live_results = []
             indexed_results = self.index.search(
                 query=query,
                 object_types=object_types,
                 path_scope=path_scope,
                 top_k=top_k,
                 tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                offset=offset,
             )
             for candidate in indexed_results:
-                resolved = self.vault.reconcile_index_entry(candidate.id, candidate.path)
-                if resolved is None:
+                stat = self.index.get_document_stat(candidate.id)
+                mtime_ns = stat[1] if stat is not None else 0
+                size = stat[2] if stat is not None else 0
+                status_tag, resolved = self._reconcile_with_cache(
+                    candidate.id,
+                    candidate.path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
+                )
+                if status_tag == "deleted":
                     stale_found = True
                     continue
+                if status_tag == "fresh":
+                    live_results.append(candidate)
+                    continue
+                if status_tag in {"updated", "moved"} and candidate.id not in reindexed_ids:
+                    reindexed_ids.add(candidate.id)
+                    stale_found = True
+                    continue
+                assert resolved is not None
                 record, path = resolved
                 candidate.path = path
                 candidate.title = record.title
                 candidate.type = record.type
+                candidate.tags = list(record.tags)
+                live_tag_set = {tag.casefold() for tag in candidate.tags}
+                if (
+                    (object_types and record.type not in object_types)
+                    or not self._matches_path_scope(path, path_scope)
+                    or (requested_tags and not all(tag in live_tag_set for tag in requested_tags))
+                    or not self._matches_paper_filters(
+                        record,
+                        status=status,
+                        year=year,
+                        year_min=year_min,
+                        year_max=year_max,
+                    )
+                ):
+                    continue
                 live_results.append(candidate)
-            if len(live_results) >= top_k or not stale_found:
+            if not stale_found:
                 return live_results[:top_k]
+        return live_results[:top_k]
 
     def _list_live_tags(
         self,
@@ -693,33 +1141,71 @@ class KnowledgeTools:
         object_type: Literal["note", "paper-card"] | None,
         path_scope: str | None,
         limit: int,
-    ) -> list[str]:
+    ) -> tuple[list[str], dict[str, int]]:
         stale_found = False
-        live_tags: list[str] = []
-        seen_tags: set[str] = set()
+        scan_cache_holder: list[dict[str, tuple[ObjectRecord, str]] | None] = [None]
+        checked_docs: dict[str, tuple[list[str] | None, str] | None] = {}
+        conflict_docs: set[str] = set()
+        doc_tags_seen: dict[str, set[str]] = {}
+        counts: dict[str, int] = {}
         tag_references = self.index.list_tag_references(
             object_type=object_type,
             path_scope=path_scope,
         )
         for candidate in tag_references:
-            if len(live_tags) >= limit:
-                break
+            doc_id = str(candidate["id"])
+            doc_path = str(candidate["path"])
             tag = str(candidate["tag"])
-            if tag in seen_tags:
+            if doc_id not in checked_docs:
+                raw_mtime = candidate.get("mtime_ns")
+                raw_size = candidate.get("size")
+                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
+                size = raw_size if isinstance(raw_size, int) else 0
+                status_tag, resolved = self._reconcile_with_cache(
+                    doc_id,
+                    doc_path,
+                    mtime_ns,
+                    size,
+                    scan_cache_holder,
+                )
+                if status_tag == "deleted":
+                    checked_docs[doc_id] = None
+                    stale_found = True
+                elif status_tag == "fresh":
+                    checked_docs[doc_id] = (None, doc_path)
+                else:
+                    assert resolved is not None
+                    record, live_path = resolved
+                    if status_tag == "conflict":
+                        conflict_docs.add(doc_id)
+                    else:
+                        stale_found = True
+                    if (
+                        object_type is not None and record.type != object_type
+                    ) or not self._matches_path_scope(live_path, path_scope):
+                        checked_docs[doc_id] = None
+                    else:
+                        checked_docs[doc_id] = (list(record.tags), live_path)
+            entry = checked_docs[doc_id]
+            if entry is None:
                 continue
-            resolved = self.vault.reconcile_index_entry(
-                str(candidate["id"]),
-                str(candidate["path"]),
-            )
-            if resolved is None:
-                stale_found = True
+            live_tags, _ = entry
+            if live_tags is not None and tag not in live_tags:
+                if doc_id not in conflict_docs:
+                    stale_found = True
                 continue
-            seen_tags.add(tag)
-            live_tags.append(tag)
+            seen = doc_tags_seen.setdefault(tag, set())
+            if doc_id not in seen:
+                seen.add(doc_id)
+                counts[tag] = counts.get(tag, 0) + 1
         if stale_found:
-            return self.index.list_tags(
+            rows = self.index.list_tag_counts(
                 object_type=object_type,
                 path_scope=path_scope,
                 limit=limit,
             )
-        return live_tags
+            tags = [str(row["tag"]) for row in rows]
+            tag_counts = {str(row["tag"]): int(row["count"]) for row in rows}
+            return tags, tag_counts
+        tags = sorted(counts, key=lambda t: (t.casefold(), t))[:limit]
+        return tags, {tag: counts[tag] for tag in tags}

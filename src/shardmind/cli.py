@@ -17,6 +17,10 @@ def main(argv: list[str] | None = None) -> int:
 
     subparsers.add_parser("init-vault", help="Create the canonical ShardMind vault layout.")
     subparsers.add_parser("reindex-all", help="Rebuild the derived SQLite index from the vault.")
+    subparsers.add_parser(
+        "sync-index",
+        help="Incrementally synchronize the SQLite index with changed vault files.",
+    )
 
     invoke_parser = subparsers.add_parser("invoke", help="Invoke a tool with a JSON payload.")
     invoke_parser.add_argument("tool_name")
@@ -32,18 +36,60 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "reindex-all":
-            records, skipped_paths = runtime.vault.list_indexable_objects()
-            runtime.index.rebuild(records)
-            print(len(records))
+            records, skipped_paths = runtime.vault.list_indexable_objects_with_stats()
+            duplicate_paths = runtime.index.rebuild(records)
+            print(len(records) - len(duplicate_paths))
             if skipped_paths:
                 print(
                     f"Skipped {len(skipped_paths)} malformed file(s): {', '.join(skipped_paths)}",
                     file=sys.stderr,
                 )
+            if duplicate_paths:
+                print(
+                    f"Skipped {len(duplicate_paths)} duplicate file(s): "
+                    f"{', '.join(duplicate_paths)}",
+                    file=sys.stderr,
+                )
+            return 0
+
+        if args.command == "sync-index":
+            summary = runtime.vault.sync_index()
+            print(json.dumps(summary, indent=2, sort_keys=True))
             return 0
 
         if args.command == "invoke":
-            payload = json.loads(args.payload)
+            try:
+                payload = json.loads(args.payload)
+            except json.JSONDecodeError as exc:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "INVALID_INPUT",
+                                "message": f"Invalid JSON payload: {exc.msg}",
+                            },
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 1
+            if not isinstance(payload, dict):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "INVALID_INPUT",
+                                "message": "Payload must be a JSON object.",
+                            },
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                return 1
             response = runtime.tools.invoke(args.tool_name, payload)
             print(json.dumps(response, indent=2, sort_keys=True))
             return 0 if response.get("ok") else 1

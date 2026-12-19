@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -399,7 +400,7 @@ class MCPToolsTest(unittest.TestCase):
             parameters["properties"]["tags"]["description"],
         )
         self.assertIn(
-            "shardmind.list_tags",
+            "shardmind_list_tags",
             parameters["properties"]["tags"]["description"],
         )
         create_paper = server._tool_manager._tools["shardmind_create_paper_card"]  # noqa: SLF001
@@ -438,7 +439,7 @@ class MCPToolsTest(unittest.TestCase):
             create_paper.parameters["properties"]["tags"]["description"],
         )
         self.assertIn(
-            "shardmind.list_tags",
+            "shardmind_list_tags",
             create_paper.parameters["properties"]["tags"]["description"],
         )
         edit_note = server._tool_manager._tools["shardmind_edit_note"]  # noqa: SLF001
@@ -655,3 +656,618 @@ class MCPToolsTest(unittest.TestCase):
         )
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "INVALID_INPUT")
+
+    def test_all_registered_tools_have_descriptions_and_annotations(self) -> None:
+        server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
+        tools = server._tool_manager._tools  # noqa: SLF001
+        expected_names = {
+            "shardmind_append_to_note",
+            "shardmind_create_note",
+            "shardmind_create_paper_card",
+            "shardmind_delete_object",
+            "shardmind_edit_note",
+            "shardmind_edit_paper_card",
+            "shardmind_get_object",
+            "shardmind_list_objects",
+            "shardmind_list_tags",
+            "shardmind_move_object",
+            "shardmind_reindex_all",
+            "shardmind_search",
+            "shardmind_sync_index",
+        }
+        self.assertEqual(set(tools.keys()), expected_names)
+        self.assertEqual(len(tools), 13)
+
+        read_only_tools = {
+            "shardmind_get_object",
+            "shardmind_list_objects",
+            "shardmind_list_tags",
+            "shardmind_search",
+        }
+        destructive_tools = {"shardmind_delete_object"}
+        idempotent_tools = {"shardmind_reindex_all", "shardmind_sync_index"}
+
+        for name, tool in tools.items():
+            self.assertTrue(
+                tool.description and tool.description.strip(), f"Empty docstring: {name}"
+            )
+            annotations = tool.annotations
+            self.assertIsNotNone(annotations, f"Missing annotations on {name}")
+            self.assertIs(annotations.openWorldHint, False, f"openWorldHint on {name}")
+            self.assertIs(
+                annotations.readOnlyHint,
+                name in read_only_tools,
+                f"readOnlyHint on {name}",
+            )
+            self.assertIs(
+                annotations.destructiveHint,
+                name in destructive_tools,
+                f"destructiveHint on {name}",
+            )
+            self.assertIs(
+                annotations.idempotentHint,
+                name in idempotent_tools,
+                f"idempotentHint on {name}",
+            )
+
+    def test_create_paper_card_exposes_status_enum_and_strict_sections_defs(self) -> None:
+        server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
+        create_paper = server._tool_manager._tools["shardmind_create_paper_card"]  # noqa: SLF001
+        params = create_paper.parameters
+        status_schema = params["properties"]["status"]
+        enum_values: list[str] = []
+        if "enum" in status_schema:
+            enum_values = list(status_schema["enum"])
+        else:
+            for variant in status_schema.get("anyOf", []):
+                if "enum" in variant:
+                    enum_values = list(variant["enum"])
+                    break
+        self.assertEqual(
+            set(enum_values),
+            {"unread", "queued", "reading", "reviewed", "archived"},
+        )
+
+        self.assertIn("$defs", params)
+        sections_def = params["$defs"]["PaperCardSectionsPatch"]
+        self.assertIs(sections_def.get("additionalProperties"), False)
+        self.assertNotIn("user_notes", sections_def.get("properties", {}))
+
+        with self.assertRaises(ToolError):
+            anyio.run(
+                create_paper.run,
+                {
+                    "title": "Strict sections",
+                    "sections": {"user_notes": "forbidden"},
+                },
+            )
+
+    def test_invoke_validates_bounds_types_and_bools(self) -> None:
+        bad_top_k = self.runtime.tools.invoke("shardmind_search", {"query": "test", "top_k": -1})
+        self.assertFalse(bad_top_k["ok"])
+        self.assertEqual(bad_top_k["error"]["code"], "INVALID_INPUT")
+
+        bad_limit = self.runtime.tools.invoke("shardmind_list_objects", {"limit": 999})
+        self.assertFalse(bad_limit["ok"])
+        self.assertEqual(bad_limit["error"]["code"], "INVALID_INPUT")
+
+        bad_tags = self.runtime.tools.invoke(
+            "shardmind_create_note",
+            {"title": "Bad tags", "content": "body", "tags": "not-a-list"},
+        )
+        self.assertFalse(bad_tags["ok"])
+        self.assertEqual(bad_tags["error"]["code"], "INVALID_INPUT")
+
+        bool_top_k = self.runtime.tools.invoke("shardmind_search", {"query": "test", "top_k": True})
+        self.assertFalse(bool_top_k["ok"])
+        self.assertEqual(bool_top_k["error"]["code"], "INVALID_INPUT")
+
+        bool_limit = self.runtime.tools.invoke("shardmind_list_objects", {"limit": False})
+        self.assertFalse(bool_limit["ok"])
+        self.assertEqual(bool_limit["error"]["code"], "INVALID_INPUT")
+
+        unknown = self.runtime.tools.invoke(
+            "shardmind_create_note",
+            {"title": "Unknown", "content": "body", "bogus": 1},
+        )
+        self.assertFalse(unknown["ok"])
+        self.assertEqual(unknown["error"]["code"], "INVALID_INPUT")
+        self.assertIn("unexpected keyword", unknown["error"]["message"])
+
+    def test_unified_write_responses_include_wikilink_titles_and_edit_reports(self) -> None:
+        created_note = self.runtime.tools.create_note(
+            title="Unified Note",
+            content="Initial body",
+        )
+        self.assertTrue(created_note["ok"])
+        note_res = created_note["result"]
+        self.assertEqual(note_res["wikilink"], Path(note_res["path"]).stem)
+        self.assertEqual(note_res["note_title"], "Unified Note")
+
+        appended = self.runtime.tools.append_to_note(id=note_res["id"], content="More text")
+        self.assertTrue(appended["ok"])
+        append_res = appended["result"]
+        self.assertEqual(append_res["wikilink"], Path(append_res["path"]).stem)
+        self.assertEqual(append_res["note_title"], "Unified Note")
+
+        edited_note = self.runtime.tools.edit_note(
+            id=note_res["id"],
+            sections={"content": "Should be skipped"},
+            mode="fill-empty",
+        )
+        self.assertTrue(edited_note["ok"])
+        edit_note_res = edited_note["result"]
+        self.assertEqual(edit_note_res["wikilink"], Path(edit_note_res["path"]).stem)
+        self.assertEqual(edit_note_res["note_title"], "Unified Note")
+        self.assertFalse(edit_note_res["changed"])
+        self.assertEqual(edit_note_res["updated_fields"], [])
+        self.assertEqual(edit_note_res["skipped_fields"], ["sections.content"])
+
+        created_paper = self.runtime.tools.create_paper_card(
+            title="Unified Paper",
+            sections={"summary": "Existing summary"},
+        )
+        self.assertTrue(created_paper["ok"])
+        paper_res = created_paper["result"]
+        self.assertEqual(paper_res["wikilink"], Path(paper_res["path"]).stem)
+        self.assertEqual(paper_res["paper_title"], "Unified Paper")
+
+        edited_paper = self.runtime.tools.edit_paper_card(
+            id=paper_res["id"],
+            sections={"summary": "Ignored summary", "why_relevant": "Added relevance"},
+            mode="fill-empty",
+        )
+        self.assertTrue(edited_paper["ok"])
+        edit_paper_res = edited_paper["result"]
+        self.assertEqual(edit_paper_res["wikilink"], Path(edit_paper_res["path"]).stem)
+        self.assertEqual(edit_paper_res["paper_title"], "Unified Paper")
+        self.assertTrue(edit_paper_res["changed"])
+        self.assertEqual(edit_paper_res["updated_fields"], ["sections.why_relevant"])
+        self.assertEqual(edit_paper_res["skipped_fields"], ["sections.summary"])
+
+        noop_paper = self.runtime.tools.edit_paper_card(
+            id=paper_res["id"],
+            sections={"summary": "Still ignored"},
+            mode="fill-empty",
+        )
+        self.assertTrue(noop_paper["ok"])
+        self.assertFalse(noop_paper["result"]["changed"])
+        self.assertEqual(noop_paper["result"]["updated_fields"], [])
+        self.assertEqual(noop_paper["result"]["skipped_fields"], ["sections.summary"])
+
+    def test_get_object_by_relative_path_and_argument_validation(self) -> None:
+        created = self.runtime.tools.create_note(
+            title="Path Lookup",
+            content="Find me by path",
+            relative_path="notes/projects/path-lookup.md",
+        )
+        self.assertTrue(created["ok"])
+
+        fetched = self.runtime.tools.get_object(relative_path="notes/projects/path-lookup.md")
+        self.assertTrue(fetched["ok"])
+        self.assertEqual(fetched["result"]["id"], created["result"]["id"])
+        self.assertEqual(fetched["result"]["path"], "notes/projects/path-lookup.md")
+
+        neither = self.runtime.tools.get_object()
+        self.assertFalse(neither["ok"])
+        self.assertEqual(neither["error"]["code"], "INVALID_INPUT")
+
+        both = self.runtime.tools.get_object(
+            id=created["result"]["id"],
+            relative_path="notes/projects/path-lookup.md",
+        )
+        self.assertFalse(both["ok"])
+        self.assertEqual(both["error"]["code"], "INVALID_INPUT")
+
+    def test_edit_paper_card_title_tag_deltas_and_duplicate_citekey(self) -> None:
+        first = self.runtime.tools.create_paper_card(
+            title="First Paper",
+            citekey="smith2025first",
+            tags=["alpha", "beta"],
+        )
+        second = self.runtime.tools.create_paper_card(
+            title="Second Paper",
+            citekey="jones2026second",
+            tags=["gamma"],
+        )
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["ok"])
+
+        edited = self.runtime.tools.edit_paper_card(
+            id=first["result"]["id"],
+            metadata={"title": "First Paper Revised"},
+            add_tags=["delta"],
+            remove_tags=["alpha"],
+            mode="refresh",
+        )
+        self.assertTrue(edited["ok"])
+        self.assertTrue(edited["result"]["changed"])
+        self.assertEqual(edited["result"]["paper_title"], "First Paper Revised")
+        self.assertIn("metadata.title", edited["result"]["updated_fields"])
+        self.assertIn("metadata.tags", edited["result"]["updated_fields"])
+
+        fetched_first = self.runtime.tools.get_object(id=first["result"]["id"])
+        self.assertTrue(fetched_first["ok"])
+        self.assertEqual(fetched_first["result"]["paper_title"], "First Paper Revised")
+        self.assertEqual(fetched_first["result"]["frontmatter"]["tags"], ["beta", "delta"])
+
+        dup = self.runtime.tools.edit_paper_card(
+            id=second["result"]["id"],
+            metadata={"citekey": "smith2025first"},
+            mode="refresh",
+        )
+        self.assertFalse(dup["ok"])
+        self.assertEqual(dup["error"]["code"], "DUPLICATE_OBJECT")
+
+        fetched_second = self.runtime.tools.get_object(id=second["result"]["id"])
+        self.assertTrue(fetched_second["ok"])
+        self.assertEqual(fetched_second["result"]["frontmatter"]["citekey"], "jones2026second")
+
+        rebuilt = self.runtime.tools.reindex_all()
+        self.assertTrue(rebuilt["ok"])
+        self.assertEqual(rebuilt["result"]["indexed_count"], 2)
+        self.assertEqual(rebuilt["result"]["skipped_count"], 0)
+
+    def test_list_tags_returns_tag_counts_and_drops_externally_removed_tags(self) -> None:
+        first = self.runtime.tools.create_note(
+            title="Tag One",
+            content="body one",
+            tags=["shared", "only-first"],
+        )
+        second = self.runtime.tools.create_note(
+            title="Tag Two",
+            content="body two",
+            tags=["shared"],
+        )
+        self.assertTrue(first["ok"])
+        self.assertTrue(second["ok"])
+
+        listed = self.runtime.tools.list_tags(limit=50)
+        self.assertTrue(listed["ok"])
+        self.assertEqual(listed["result"]["tags"], ["only-first", "shared"])
+        self.assertEqual(listed["result"]["tag_counts"], {"only-first": 1, "shared": 2})
+
+        first_path = self.runtime.settings.vault_path / first["result"]["path"]
+        original = first_path.read_text(encoding="utf-8")
+        updated = original.replace("only-first", "replacement-tag")
+        self.assertNotEqual(original, updated)
+        first_path.write_text(updated, encoding="utf-8")
+        st = first_path.stat()
+        os.utime(first_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        after = self.runtime.tools.list_tags(limit=50)
+        self.assertTrue(after["ok"])
+        self.assertNotIn("only-first", after["result"]["tags"])
+        self.assertNotIn("only-first", after["result"]["tag_counts"])
+        self.assertEqual(after["result"]["tag_counts"]["shared"], 2)
+        self.assertEqual(after["result"]["tag_counts"]["replacement-tag"], 1)
+
+    def test_list_objects_and_search_respect_scope_refresh_tags_and_filters(self) -> None:
+        moved = self.runtime.tools.create_note(
+            title="Scoped Note",
+            content="quasar beacon",
+            relative_path="notes/inbox/scoped-note.md",
+            tags=["old-tag"],
+        )
+        staying = self.runtime.tools.create_note(
+            title="Staying Note",
+            content="quasar anchor",
+            relative_path="notes/inbox/staying-note.md",
+            tags=["old-tag"],
+        )
+        paper_2023 = self.runtime.tools.create_paper_card(
+            title="Paper 2023",
+            year=2023,
+            status="reading",
+            sections={"summary": "quasar cosmology review"},
+        )
+        paper_2025 = self.runtime.tools.create_paper_card(
+            title="Paper 2025",
+            year=2025,
+            status="reviewed",
+            sections={"summary": "quasar observations"},
+        )
+        paper_2026 = self.runtime.tools.create_paper_card(
+            title="Paper 2026",
+            year=2026,
+            status="reviewed",
+            sections={"summary": "quasar outlook"},
+        )
+        for resp in (moved, staying, paper_2023, paper_2025, paper_2026):
+            self.assertTrue(resp["ok"])
+
+        # Externally edit staying note tags.
+        staying_path = self.runtime.settings.vault_path / staying["result"]["path"]
+        staying_text = staying_path.read_text(encoding="utf-8").replace("old-tag", "fresh-tag")
+        staying_path.write_text(staying_text, encoding="utf-8")
+        st = staying_path.stat()
+        os.utime(staying_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        # Externally move scoped note outside notes/inbox.
+        source = self.runtime.settings.vault_path / moved["result"]["path"]
+        destination = self.runtime.settings.vault_path / "archive" / "2026" / source.name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        source.replace(destination)
+
+        listed_scoped = self.runtime.tools.list_objects(
+            object_type="note",
+            path_scope="notes/inbox",
+            limit=10,
+        )
+        self.assertTrue(listed_scoped["ok"])
+        self.assertEqual(
+            [item["id"] for item in listed_scoped["result"]["objects"]],
+            [staying["result"]["id"]],
+        )
+
+        searched_scoped = self.runtime.tools.search(
+            query="quasar",
+            object_types=["note"],
+            path_scope="notes/inbox",
+            top_k=10,
+        )
+        self.assertTrue(searched_scoped["ok"])
+        self.assertEqual(len(searched_scoped["result"]["results"]), 1)
+        self.assertEqual(searched_scoped["result"]["results"][0]["id"], staying["result"]["id"])
+        self.assertEqual(searched_scoped["result"]["results"][0]["tags"], ["fresh-tag"])
+
+        # Filter by status, exact year, year range, and offset in list_objects and search.
+        listed_reviewed = self.runtime.tools.list_objects(
+            object_type="paper-card",
+            status="reviewed",
+            year_min=2025,
+            year_max=2026,
+            limit=10,
+        )
+        self.assertTrue(listed_reviewed["ok"])
+        reviewed_ids = {item["id"] for item in listed_reviewed["result"]["objects"]}
+        self.assertEqual(reviewed_ids, {paper_2025["result"]["id"], paper_2026["result"]["id"]})
+
+        listed_year = self.runtime.tools.list_objects(object_type="paper-card", year=2023)
+        self.assertTrue(listed_year["ok"])
+        self.assertEqual(
+            [item["id"] for item in listed_year["result"]["objects"]],
+            [paper_2023["result"]["id"]],
+        )
+
+        listed_offset = self.runtime.tools.list_objects(
+            object_type="paper-card",
+            status="reviewed",
+            limit=1,
+            offset=1,
+        )
+        self.assertTrue(listed_offset["ok"])
+        self.assertEqual(len(listed_offset["result"]["objects"]), 1)
+
+        searched_filtered = self.runtime.tools.search(
+            query="quasar",
+            object_types=["paper-card"],
+            status="reviewed",
+            year_min=2025,
+            year_max=2025,
+            top_k=10,
+        )
+        self.assertTrue(searched_filtered["ok"])
+        self.assertEqual(
+            [item["id"] for item in searched_filtered["result"]["results"]],
+            [paper_2025["result"]["id"]],
+        )
+
+        searched_year = self.runtime.tools.search(
+            query="quasar",
+            object_types=["paper-card"],
+            year=2023,
+            top_k=10,
+        )
+        self.assertTrue(searched_year["ok"])
+        self.assertEqual(
+            [item["id"] for item in searched_year["result"]["results"]],
+            [paper_2023["result"]["id"]],
+        )
+
+        searched_offset = self.runtime.tools.search(
+            query="quasar",
+            object_types=["paper-card"],
+            status="reviewed",
+            top_k=1,
+            offset=1,
+        )
+        self.assertTrue(searched_offset["ok"])
+        self.assertEqual(len(searched_offset["result"]["results"]), 1)
+
+    def test_list_objects_walks_vault_at_most_once_for_multiple_ghosts(self) -> None:
+        created = [
+            self.runtime.tools.create_note(title=f"Ghost {i}", content="body") for i in range(4)
+        ]
+        for resp in created:
+            self.assertTrue(resp["ok"])
+        for resp in created[:3]:
+            (self.runtime.settings.vault_path / resp["result"]["path"]).unlink()
+
+        with patch.object(
+            self.runtime.vault,
+            "build_vault_id_map",
+            wraps=self.runtime.vault.build_vault_id_map,
+        ) as spy:
+            listed = self.runtime.tools.list_objects(object_type="note", limit=10)
+
+        self.assertTrue(listed["ok"])
+        self.assertEqual(
+            [item["id"] for item in listed["result"]["objects"]],
+            [created[3]["result"]["id"]],
+        )
+        self.assertLessEqual(spy.call_count, 1)
+
+    def test_sync_index_reports_add_modify_remove_and_unchanged(self) -> None:
+        kept = self.runtime.tools.create_note(title="Kept", content="stable text")
+        modified = self.runtime.tools.create_note(title="Modified", content="before edit")
+        removed = self.runtime.tools.create_note(title="Removed", content="goodbye")
+        for resp in (kept, modified, removed):
+            self.assertTrue(resp["ok"])
+
+        (self.runtime.settings.vault_path / removed["result"]["path"]).unlink()
+
+        mod_path = self.runtime.settings.vault_path / modified["result"]["path"]
+        mod_path.write_text(
+            mod_path.read_text(encoding="utf-8").replace("before edit", "after external edit"),
+            encoding="utf-8",
+        )
+        st = mod_path.stat()
+        os.utime(mod_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        # Add an unindexed valid note directly on disk.
+        new_note = self.runtime.tools.create_note(title="Added External", content="new body")
+        self.assertTrue(new_note["ok"])
+        self.runtime.index.remove_object(new_note["result"]["id"])
+
+        synced = self.runtime.tools.invoke("shardmind_sync_index", {})
+        self.assertTrue(synced["ok"])
+        self.assertEqual(synced["result"]["added"], 1)
+        self.assertEqual(synced["result"]["updated"], 1)
+        self.assertEqual(synced["result"]["removed"], 1)
+        self.assertEqual(synced["result"]["unchanged"], 1)
+        self.assertEqual(synced["result"]["skipped_count"], 0)
+
+        searched = self.runtime.tools.search(query="external", object_types=["note"], top_k=10)
+        self.assertTrue(searched["ok"])
+        self.assertEqual(
+            {item["id"] for item in searched["result"]["results"]},
+            {modified["result"]["id"], new_note["result"]["id"]},
+        )
+
+    def test_search_handles_punctuation_queries_without_internal_error(self) -> None:
+        note = self.runtime.tools.create_note(
+            title="Long-term Memory",
+            content="Long-term memory referencing arxiv:2501.00001.",
+        )
+        self.assertTrue(note["ok"])
+
+        hyphen_res = self.runtime.tools.search(query="long-term", object_types=["note"], top_k=5)
+        self.assertTrue(hyphen_res["ok"])
+        self.assertEqual(hyphen_res["result"]["results"][0]["id"], note["result"]["id"])
+
+        colon_res = self.runtime.tools.search(query="arxiv:2501", object_types=["note"], top_k=5)
+        self.assertTrue(colon_res["ok"])
+        self.assertEqual(colon_res["result"]["results"][0]["id"], note["result"]["id"])
+
+    def test_search_excludes_removed_term_and_refreshes_snippet_after_external_edit(self) -> None:
+        note_a = self.runtime.tools.create_note(
+            title="Physics Note A",
+            content="quantum entanglement study",
+        )
+        self.assertTrue(note_a["ok"])
+        path_a = self.runtime.settings.vault_path / note_a["result"]["path"]
+        path_a.write_text(
+            path_a.read_text(encoding="utf-8").replace(
+                "quantum entanglement study",
+                "classical mechanics only",
+            ),
+            encoding="utf-8",
+        )
+        st_a = path_a.stat()
+        os.utime(path_a, ns=(st_a.st_atime_ns, st_a.st_mtime_ns + 1_000_000_000))
+
+        res_a = self.runtime.tools.search(query="quantum")
+        self.assertTrue(res_a["ok"])
+        self.assertEqual(res_a["result"]["results"], [])
+
+        note_b = self.runtime.tools.create_note(
+            title="Physics Note B",
+            content="quantum old phrase",
+        )
+        self.assertTrue(note_b["ok"])
+        path_b = self.runtime.settings.vault_path / note_b["result"]["path"]
+        path_b.write_text(
+            path_b.read_text(encoding="utf-8").replace(
+                "quantum old phrase",
+                "quantum new phrase",
+            ),
+            encoding="utf-8",
+        )
+        st_b = path_b.stat()
+        os.utime(path_b, ns=(st_b.st_atime_ns, st_b.st_mtime_ns + 1_000_000_000))
+
+        res_b = self.runtime.tools.search(query="quantum")
+        self.assertTrue(res_b["ok"])
+        self.assertEqual(len(res_b["result"]["results"]), 1)
+        snippet = res_b["result"]["results"][0]["snippet"]
+        self.assertIn("new phrase", snippet)
+        self.assertNotIn("old phrase", snippet)
+
+    def test_external_duplicate_citekey_does_not_crash_read_tools(self) -> None:
+        pc1 = self.runtime.tools.create_paper_card(
+            title="First Citekey Paper",
+            citekey="alpha2025dup",
+            tags=["dupcheck"],
+            sections={"summary": "sharedduptoken first paper"},
+        )
+        pc2 = self.runtime.tools.create_paper_card(
+            title="Second Citekey Paper",
+            citekey="beta2026dup",
+            tags=["dupcheck"],
+            sections={"summary": "sharedduptoken second paper"},
+        )
+        self.assertTrue(pc1["ok"])
+        self.assertTrue(pc2["ok"])
+        pc2_id = pc2["result"]["id"]
+        pp2 = pc2["result"]["path"]
+
+        disk_path = self.runtime.settings.vault_path / pp2
+        disk_path.write_text(
+            disk_path.read_text(encoding="utf-8").replace("beta2026dup", "alpha2025dup"),
+            encoding="utf-8",
+        )
+        st = disk_path.stat()
+        os.utime(disk_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        self.assertTrue(self.runtime.tools.list_objects()["ok"])
+        self.assertTrue(self.runtime.tools.search(query="sharedduptoken")["ok"])
+        self.assertTrue(self.runtime.tools.list_tags()["ok"])
+        self.assertTrue(self.runtime.tools.get_object(id=pc2_id)["ok"])
+        self.assertTrue(self.runtime.tools.get_object(relative_path=pp2)["ok"])
+
+    def test_fastmcp_rejects_bool_for_top_level_int_parameters(self) -> None:
+        server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
+        tools = server._tool_manager._tools  # noqa: SLF001
+        cases = [
+            ("shardmind_list_objects", {"limit": True}),
+            ("shardmind_search", {"query": "x", "top_k": True}),
+            ("shardmind_create_paper_card", {"title": "T", "year": True}),
+        ]
+        for tool_name, payload in cases:
+            with self.subTest(tool=tool_name, payload=payload):
+                with self.assertRaises(ToolError):
+                    anyio.run(tools[tool_name].run, payload)
+
+    def test_list_objects_replaced_file_walks_vault_at_most_once(self) -> None:
+        n1 = self.runtime.tools.create_note(title="Note One", content="first body")
+        n2 = self.runtime.tools.create_note(title="Note Two", content="second body longer")
+        n3 = self.runtime.tools.create_note(title="Note Three", content="third body")
+        n4 = self.runtime.tools.create_note(title="Note Four", content="fourth body longer")
+        for resp in (n1, n2, n3, n4):
+            self.assertTrue(resp["ok"])
+
+        p1 = self.runtime.settings.vault_path / n1["result"]["path"]
+        p2 = self.runtime.settings.vault_path / n2["result"]["path"]
+        p3 = self.runtime.settings.vault_path / n3["result"]["path"]
+        p4 = self.runtime.settings.vault_path / n4["result"]["path"]
+
+        p1.write_text(p2.read_text(encoding="utf-8"), encoding="utf-8")
+        st1 = p1.stat()
+        os.utime(p1, ns=(st1.st_atime_ns, st1.st_mtime_ns + 1_000_000_000))
+        p2.unlink()
+
+        p3.write_text(p4.read_text(encoding="utf-8"), encoding="utf-8")
+        st3 = p3.stat()
+        os.utime(p3, ns=(st3.st_atime_ns, st3.st_mtime_ns + 1_000_000_000))
+        p4.unlink()
+
+        with patch.object(
+            self.runtime.vault,
+            "build_vault_id_map",
+            wraps=self.runtime.vault.build_vault_id_map,
+        ) as spy:
+            listed = self.runtime.tools.list_objects(limit=50)
+
+        self.assertTrue(listed["ok"])
+        self.assertLessEqual(spy.call_count, 1)
