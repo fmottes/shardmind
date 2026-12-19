@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import unittest
@@ -9,8 +10,8 @@ from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
 from shardmind.config import Settings, default_vault_path
-from shardmind.errors import DuplicateObjectError, InvalidInputError
-from shardmind.models import PaperCard
+from shardmind.errors import DuplicateObjectError, InvalidInputError, NotFoundError
+from shardmind.models import Note, NoteProvenance, NoteSections, PaperCard
 from shardmind.vault.ids import slugify
 from shardmind.vault.markdown import parse_note, parse_paper_card, render_note, render_paper_card
 
@@ -586,3 +587,599 @@ Summary here
         note, _ = self.runtime.vault.create_note(content="body", title="n", tags=["ok"])
         with self.assertRaisesRegex(InvalidInputError, "non-numerical"):
             self.runtime.vault.update_note(note.id, metadata={"tags": ["999"]}, mode="refresh")
+
+    def test_paper_card_round_trip_preserves_fenced_hash_and_user_subheading(self) -> None:
+        fenced_notes = "Before code\n\n```python\n# comment\nx = 1\n```\n\nAfter code"
+        user_notes = "Intro\n\n# Subheading\n\nKeep this user detail"
+        paper_card, relative_path = self.runtime.vault.create_paper_card(
+            title="Fenced Hash Card",
+            sections={"notes": fenced_notes},
+        )
+        paper_card.sections.user_notes = user_notes
+        self.runtime.vault._write_object(relative_path, render_paper_card(paper_card))  # noqa: SLF001
+
+        updated, _ = self.runtime.vault.update_paper_card_sections(
+            paper_card.id,
+            sections={"summary": "Concise summary"},
+            mode="refresh",
+        )
+        disk_card = parse_paper_card(
+            (self.runtime.settings.vault_path / relative_path).read_text(encoding="utf-8")
+        )
+        self.assertEqual(updated.sections.notes, fenced_notes)
+        self.assertEqual(updated.sections.user_notes, user_notes)
+        self.assertEqual(disk_card.sections.notes, fenced_notes)
+        self.assertEqual(disk_card.sections.user_notes, user_notes)
+        self.assertEqual(disk_card.sections.summary, "Concise summary")
+
+    def test_list_indexable_objects_skips_plain_obsidian_note_with_frontmatter(self) -> None:
+        note, note_path = self.runtime.vault.create_note(title="Tracked", content="body")
+        obsidian_note = self.runtime.settings.vault_path / "notes" / "inbox" / "daily-plain.md"
+        obsidian_note.write_text("---\ntags: [daily]\n---\n\nHello Obsidian\n", encoding="utf-8")
+
+        records, skipped = self.runtime.vault.list_indexable_objects()
+
+        self.assertEqual(records, [(note, note_path)])
+        self.assertEqual(skipped, ["notes/inbox/daily-plain.md"])
+
+    def test_frontmatter_null_values_parse_to_empty_strings(self) -> None:
+        markdown = """---
+id: note-00000000000000000000000000000001
+type: note
+title: null
+tags: []
+provenance:
+  created_from: null
+created_at: 2026-03-18T15:42:00Z
+updated_at: 2026-03-18T15:45:00Z
+---
+
+# Content
+
+Hello
+"""
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.title, "")
+        self.assertEqual(parsed.provenance.created_from, "")
+
+    def test_frontmatter_zero_indent_list_followed_by_sibling_key(self) -> None:
+        markdown = """---
+id: note-00000000000000000000000000000002
+type: note
+tags:
+- a
+- b
+title: Foo
+provenance:
+  created_from: mcp
+created_at: 2026-03-18T15:42:00Z
+updated_at: 2026-03-18T15:45:00Z
+---
+
+# Content
+
+Body
+"""
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.tags, ["a", "b"])
+        self.assertEqual(parsed.title, "Foo")
+
+    def test_frontmatter_four_space_indented_list_and_mapping(self) -> None:
+        markdown = """---
+id: note-00000000000000000000000000000003
+type: note
+title: Indented
+tags:
+    - alpha
+    - beta
+provenance:
+    created_from: obsidian
+created_at: 2026-03-18T15:42:00Z
+updated_at: 2026-03-18T15:45:00Z
+---
+
+# Content
+
+Body
+"""
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.tags, ["alpha", "beta"])
+        self.assertEqual(parsed.provenance.created_from, "obsidian")
+
+    def test_frontmatter_double_quoted_edge_scalar_does_not_crash(self) -> None:
+        markdown = """---
+id: note-00000000000000000000000000000004
+type: note
+title: "A" and "B"
+tags: []
+provenance:
+  created_from: mcp
+created_at: 2026-03-18T15:42:00Z
+updated_at: 2026-03-18T15:45:00Z
+---
+
+# Content
+
+Body
+"""
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.title, '"A" and "B"')
+
+    def test_frontmatter_closing_delimiter_at_eof_without_trailing_newline(self) -> None:
+        markdown = (
+            "---\n"
+            "id: note-00000000000000000000000000000005\n"
+            "type: note\n"
+            "title: EOF Close\n"
+            "tags: []\n"
+            "created_at: 2026-03-18T15:42:00Z\n"
+            "updated_at: 2026-03-18T15:45:00Z\n"
+            "---"
+        )
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.title, "EOF Close")
+        self.assertEqual(parsed.sections.content, "")
+
+    def test_note_empty_content_without_trailing_newline(self) -> None:
+        markdown = (
+            "---\n"
+            "id: note-00000000000000000000000000000006\n"
+            "type: note\n"
+            "title: Empty\n"
+            "tags: []\n"
+            "created_at: 2026-03-18T15:42:00Z\n"
+            "updated_at: 2026-03-18T15:45:00Z\n"
+            "---\n\n"
+            "# Content"
+        )
+        parsed = parse_note(markdown)
+        self.assertEqual(parsed.sections.content, "")
+
+    def test_paper_card_year_bool_rejected_on_write_and_parsed_as_none(self) -> None:
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.create_paper_card(title="Bool year", year=True)  # type: ignore[arg-type]
+
+        card, _ = self.runtime.vault.create_paper_card(title="Valid year", year=2025)
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.update_paper_card_sections(
+                card.id,
+                metadata={"year": True},
+                mode="refresh",
+            )
+
+        markdown = """---
+id: paper-00000000000000000000000000000007
+type: paper-card
+title: Bool Year Raw
+year: true
+created_at: 2026-03-18T15:42:00Z
+updated_at: 2026-03-18T15:45:00Z
+---
+
+# Notes
+"""
+        parsed = parse_paper_card(markdown)
+        self.assertIsNone(parsed.year)
+
+    def test_utf8_non_ascii_title_and_authors_round_trip_unescaped(self) -> None:
+        paper_card, relative_path = self.runtime.vault.create_paper_card(
+            title="Schrödinger Equation Notes",
+            authors=["Paul Erdős", "Erwin Schrödinger"],
+            sections={"notes": "Non-ASCII check"},
+        )
+        raw = (self.runtime.settings.vault_path / relative_path).read_text(encoding="utf-8")
+        self.assertIn("Schrödinger", raw)
+        self.assertIn("Paul Erdős", raw)
+        self.assertNotIn("\\u00", raw)
+        parsed = parse_paper_card(raw)
+        self.assertEqual(parsed.title, paper_card.title)
+        self.assertEqual(parsed.authors, ["Paul Erdős", "Erwin Schrödinger"])
+
+    def test_delete_object_last_note_in_inbox_keeps_inbox_dir(self) -> None:
+        note, relative_path = self.runtime.vault.create_note(
+            title="Only inbox note",
+            content="Body",
+            destination="inbox",
+        )
+        self.runtime.vault.delete_object(note.id)
+
+        self.assertFalse((self.runtime.settings.vault_path / relative_path).exists())
+        self.assertTrue((self.runtime.settings.vault_path / "notes" / "inbox").is_dir())
+
+    def test_move_object_prunes_empty_nested_source_dirs(self) -> None:
+        note, old_path = self.runtime.vault.create_note(
+            title="Nested move source",
+            content="Body",
+            relative_path="archive/2026/reorg/tmp/n.md",
+        )
+        _, new_path = self.runtime.vault.move_object(note.id, "notes/inbox/n.md")
+
+        self.assertEqual(new_path, "notes/inbox/n.md")
+        self.assertFalse((self.runtime.settings.vault_path / old_path).exists())
+        self.assertFalse((self.runtime.settings.vault_path / "archive" / "2026" / "reorg").exists())
+        self.assertFalse((self.runtime.settings.vault_path / "archive" / "2026").exists())
+        self.assertTrue((self.runtime.settings.vault_path / "archive").is_dir())
+
+    def test_move_object_case_only_rename_succeeds(self) -> None:
+        note, old_path = self.runtime.vault.create_note(
+            title="Case test",
+            content="Body",
+            relative_path="notes/inbox/CaseTest.md",
+        )
+        moved, new_path = self.runtime.vault.move_object(note.id, "notes/inbox/casetest.md")
+
+        self.assertEqual(moved.id, note.id)
+        self.assertEqual(old_path, "notes/inbox/CaseTest.md")
+        self.assertEqual(new_path, "notes/inbox/casetest.md")
+        self.assertTrue((self.runtime.settings.vault_path / new_path).exists())
+        self.assertEqual(self.runtime.index.get_path(note.id), new_path)
+
+    def test_create_note_rejects_case_variant_protected_paper_dir(self) -> None:
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.create_note(
+                title="Case bypass",
+                content="Body",
+                relative_path="library/Papers/note.md",
+            )
+
+    def test_create_note_rejects_backslash_relative_path(self) -> None:
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.create_note(
+                title="Backslash path",
+                content="Body",
+                relative_path="notes\\inbox\\bad.md",
+            )
+
+    def test_symlink_escaping_vault_is_rejected(self) -> None:
+        outside_file = self.root / "outside.md"
+        outside_file.write_text("outside", encoding="utf-8")
+        link_file = self.runtime.settings.vault_path / "notes" / "inbox" / "escape.md"
+        link_file.symlink_to(outside_file)
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.read_object_by_path("notes/inbox/escape.md")
+
+        outside_dir = self.root / "outside-dir"
+        outside_dir.mkdir()
+        link_dir = self.runtime.settings.vault_path / "notes" / "escape-dir"
+        link_dir.symlink_to(outside_dir)
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.create_note(
+                title="Escape",
+                content="Body",
+                relative_path="notes/escape-dir/bad.md",
+            )
+
+    def test_edit_paper_card_duplicate_citekey_fails_before_writing_disk(self) -> None:
+        first, _ = self.runtime.vault.create_paper_card(
+            title="First Paper",
+            citekey="alpha2025one",
+        )
+        second, second_path = self.runtime.vault.create_paper_card(
+            title="Second Paper",
+            citekey="beta2025two",
+        )
+        disk_path = self.runtime.settings.vault_path / second_path
+        before_text = disk_path.read_text(encoding="utf-8")
+
+        with self.assertRaises(DuplicateObjectError):
+            self.runtime.vault.update_paper_card_sections(
+                second.id,
+                metadata={"citekey": first.citekey},
+                mode="refresh",
+            )
+
+        self.assertEqual(disk_path.read_text(encoding="utf-8"), before_text)
+        records = self.runtime.vault.list_objects_strict()
+        self.assertEqual(len(records), 2)
+        skipped = self.runtime.index.rebuild(records)
+        self.assertEqual(skipped, [])
+        self.assertEqual(self.runtime.index.get_path(second.id), second_path)
+
+    def test_stale_duplicate_candidate_reindexes_and_does_not_block_create(self) -> None:
+        original, original_path = self.runtime.vault.create_paper_card(
+            title="Original Old Title",
+            citekey="old2025paper",
+        )
+        original.title = "Manually Renamed Title"
+        (self.runtime.settings.vault_path / original_path).write_text(
+            render_paper_card(original),
+            encoding="utf-8",
+        )
+
+        created, created_path = self.runtime.vault.create_paper_card(
+            title="Original Old Title",
+            citekey="new2025paper",
+        )
+
+        self.assertNotEqual(created.id, original.id)
+        self.assertTrue((self.runtime.settings.vault_path / created_path).exists())
+        indexed = {
+            str(item["id"]): str(item["title"]) for item in self.runtime.index.list_objects()
+        }
+        self.assertEqual(indexed[original.id], "Manually Renamed Title")
+        self.assertEqual(indexed[created.id], "Original Old Title")
+
+    def test_read_object_stale_deleted_id_scans_at_most_once(self) -> None:
+        note, relative_path = self.runtime.vault.create_note(title="Gone", content="Body")
+        (self.runtime.settings.vault_path / relative_path).unlink()
+
+        with patch.object(
+            self.runtime.vault,
+            "_scan_for_object",
+            wraps=self.runtime.vault._scan_for_object,  # noqa: SLF001
+        ) as scan_mock:
+            with self.assertRaises(NotFoundError):
+                self.runtime.vault.read_object(note.id)
+
+        self.assertLessEqual(scan_mock.call_count, 1)
+        self.assertIsNone(self.runtime.index.get_path(note.id))
+
+    def test_env_default_note_destination_scratch_honored(self) -> None:
+        self.env.stop()
+        with patch.dict(
+            "os.environ",
+            {
+                "SHARDMIND_VAULT_PATH": str(self.root / "vault-scratch"),
+                "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "scratch.sqlite3"),
+                "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+                "SHARDMIND_DEFAULT_NOTE_DESTINATION": "scratch",
+            },
+            clear=False,
+        ):
+            runtime = build_runtime()
+            self.addCleanup(runtime.close)
+            _, relative_path = runtime.vault.create_note(title="Scratch", content="Hello")
+        self.assertTrue(relative_path.startswith("notes/scratch/"))
+
+    def test_env_empty_vault_and_sqlite_paths_fall_back_to_defaults(self) -> None:
+        self.env.stop()
+        home = self.root / "home-empty"
+        with patch.dict(
+            "os.environ",
+            {
+                "HOME": str(home),
+                "SHARDMIND_VAULT_PATH": "",
+                "SHARDMIND_SQLITE_PATH": "",
+                "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+            },
+            clear=True,
+        ):
+            settings = Settings.load()
+        self.assertEqual(settings.vault_path, default_vault_path(home))
+        self.assertNotEqual(settings.sqlite_path, Path("."))
+        self.assertEqual(settings.sqlite_path.name, "shardmind.sqlite3")
+        self.assertTrue(settings.sqlite_path.is_relative_to(home))
+
+    def test_update_paper_card_with_report_title_and_fill_empty_skip(self) -> None:
+        card, path = self.runtime.vault.create_paper_card(
+            title="Initial Title",
+            sections={"summary": "Already filled"},
+        )
+        updated, updated_path, changed, updated_fields, skipped_fields = (
+            self.runtime.vault.update_paper_card_with_report(
+                card.id,
+                metadata={"title": "Renamed Title"},
+                mode="refresh",
+            )
+        )
+        self.assertEqual(updated.title, "Renamed Title")
+        self.assertEqual(updated_path, path)
+        self.assertTrue(changed)
+        self.assertEqual(updated_fields, ["metadata.title"])
+        self.assertEqual(skipped_fields, [])
+
+        _, _, changed_skip, updated_skip, skipped = (
+            self.runtime.vault.update_paper_card_with_report(
+                card.id,
+                sections={"summary": "Should not overwrite"},
+                mode="fill-empty",
+            )
+        )
+        self.assertFalse(changed_skip)
+        self.assertEqual(updated_skip, [])
+        self.assertEqual(skipped, ["sections.summary"])
+
+    def test_update_paper_card_add_and_remove_tags_and_conflict(self) -> None:
+        card, _ = self.runtime.vault.create_paper_card(
+            title="Tagged Paper",
+            tags=["Memory", "agents"],
+        )
+        updated, _, changed, updated_fields, skipped_fields = (
+            self.runtime.vault.update_paper_card_with_report(
+                card.id,
+                add_tags=["memory", "RAG"],
+                remove_tags=["AGENTS"],
+                mode="refresh",
+            )
+        )
+        self.assertTrue(changed)
+        self.assertEqual(updated.tags, ["Memory", "RAG"])
+        self.assertEqual(updated_fields, ["metadata.tags"])
+        self.assertEqual(skipped_fields, [])
+
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.update_paper_card_sections(
+                card.id,
+                metadata={"tags": ["one"]},
+                add_tags=["two"],
+                mode="refresh",
+            )
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.update_paper_card_sections(
+                card.id,
+                metadata={"tags": ["one"]},
+                remove_tags=["one"],
+                mode="refresh",
+            )
+
+    def test_sync_index_incremental_and_skips_malformed_and_duplicate_citekey(self) -> None:
+        unchanged, unchanged_path = self.runtime.vault.create_note(
+            title="Unchanged",
+            content="stays untouched",
+        )
+        modified, modified_path = self.runtime.vault.create_note(
+            title="Modified",
+            content="before",
+        )
+        deleted, deleted_path = self.runtime.vault.create_note(
+            title="Deleted",
+            content="will be deleted",
+        )
+        existing_card, existing_card_path = self.runtime.vault.create_paper_card(
+            title="Original Citekey Card",
+            citekey="dup2026citekey",
+        )
+
+        # Modify one file on disk (different length guarantees stat change).
+        modified.sections.content = "after with significantly longer content"
+        (self.runtime.settings.vault_path / modified_path).write_text(
+            render_note(modified),
+            encoding="utf-8",
+        )
+        # Delete one file on disk.
+        (self.runtime.settings.vault_path / deleted_path).unlink()
+        # Add one valid note directly on disk.
+        added_path = "notes/inbox/manual-added.md"
+        added = Note(
+            id="note-11111111111111111111111111111111",
+            title="Manual Added",
+            tags=[],
+            provenance=NoteProvenance(created_from="manual"),
+            created_at="2026-03-18T15:42:00Z",
+            updated_at="2026-03-18T15:42:00Z",
+            sections=NoteSections(content="Added directly on disk"),
+        )
+        (self.runtime.settings.vault_path / added_path).write_text(
+            render_note(added),
+            encoding="utf-8",
+        )
+        # Add one malformed file.
+        malformed_path = "notes/inbox/broken-sync.md"
+        (self.runtime.settings.vault_path / malformed_path).write_text(
+            "not valid frontmatter",
+            encoding="utf-8",
+        )
+        # Add one duplicate-citekey paper card directly on disk.
+        dup_path = "library/papers/dup-sync.md"
+        dup_card = PaperCard(
+            id="paper-22222222222222222222222222222222",
+            title="Duplicate Citekey Card",
+            citekey="dup2026citekey",
+            created_at="2026-03-18T15:42:00Z",
+            updated_at="2026-03-18T15:42:00Z",
+        )
+        (self.runtime.settings.vault_path / dup_path).write_text(
+            render_paper_card(dup_card),
+            encoding="utf-8",
+        )
+
+        parsed_paths: list[str] = []
+        original_parse = self.runtime.vault._safe_parse_object_path  # noqa: SLF001
+
+        def tracking_parse(path: Path) -> object:
+            parsed_paths.append(path.relative_to(self.runtime.settings.vault_path).as_posix())
+            return original_parse(path)
+
+        with patch.object(
+            self.runtime.vault, "_safe_parse_object_path", side_effect=tracking_parse
+        ):
+            report = self.runtime.vault.sync_index()
+
+        self.assertEqual(report["added"], 1)
+        self.assertEqual(report["updated"], 1)
+        self.assertEqual(report["removed"], 1)
+        self.assertEqual(report["unchanged"], 2)
+        self.assertEqual(set(report["skipped_paths"]), {malformed_path, dup_path})
+        self.assertEqual(report["skipped_count"], 2)
+        self.assertNotIn(unchanged_path, parsed_paths)
+        self.assertNotIn(existing_card_path, parsed_paths)
+        self.assertIn(modified_path, parsed_paths)
+        self.assertIn(added_path, parsed_paths)
+        self.assertIsNotNone(self.runtime.index.get_path(unchanged.id))
+        self.assertIsNotNone(self.runtime.index.get_path(existing_card.id))
+        self.assertIsNotNone(self.runtime.index.get_path(added.id))
+        self.assertIsNone(self.runtime.index.get_path(deleted.id))
+        self.assertIsNone(self.runtime.index.get_path(dup_card.id))
+
+    def test_external_symlink_skipped_by_discovery_and_sync(self) -> None:
+        outside_note = Note(
+            id="note-33333333333333333333333333333333",
+            title="External Symlink Note",
+            tags=[],
+            provenance=NoteProvenance(created_from="manual"),
+            created_at="2026-03-18T15:42:00Z",
+            updated_at="2026-03-18T15:42:00Z",
+            sections=NoteSections(content="Outside vault body"),
+        )
+        outside_file = self.root / "external-sym.md"
+        outside_file.write_text(render_note(outside_note), encoding="utf-8")
+        sym_path = self.runtime.settings.vault_path / "notes" / "inbox" / "sym.md"
+        sym_path.symlink_to(outside_file)
+
+        records, skipped = self.runtime.vault.list_indexable_objects()
+        self.assertEqual(records, [])
+        self.assertEqual(skipped, ["notes/inbox/sym.md"])
+
+        report = self.runtime.vault.sync_index()
+        self.assertEqual(report["added"], 0)
+        self.assertEqual(report["skipped_paths"], ["notes/inbox/sym.md"])
+        self.assertIsNone(self.runtime.index.get_path(outside_note.id))
+
+        with self.assertRaises(ValueError):
+            self.runtime.vault.list_objects_strict()
+
+    def test_create_note_through_symlink_to_existing_external_file_raises_invalid_input(
+        self,
+    ) -> None:
+        outside_dir = self.root / "ext-dir"
+        outside_dir.mkdir()
+        (outside_dir / "exists.md").write_text("existing", encoding="utf-8")
+        link_dir = self.runtime.settings.vault_path / "notes" / "extlink"
+        link_dir.symlink_to(outside_dir)
+
+        with self.assertRaises(InvalidInputError):
+            self.runtime.vault.create_note(
+                title="Escape existing",
+                content="hi",
+                relative_path="notes/extlink/exists.md",
+            )
+
+    def test_sync_index_skips_duplicate_id_without_clobbering_or_pingpong(self) -> None:
+        n1, original_path = self.runtime.vault.create_note(
+            title="Original Duplicate Source",
+            content="Unique body for duplicate test",
+        )
+        copy_rel = "notes/inbox/copy.md"
+        source_file = self.runtime.settings.vault_path / original_path
+        copy_file = self.runtime.settings.vault_path / copy_rel
+        shutil.copy2(source_file, copy_file)
+
+        first = self.runtime.vault.sync_index()
+        self.assertIn(copy_rel, first["skipped_paths"])
+        self.assertEqual(self.runtime.index.get_path(n1.id), original_path)
+
+        second = self.runtime.vault.sync_index()
+        self.assertIn(copy_rel, second["skipped_paths"])
+        self.assertEqual(self.runtime.index.get_path(n1.id), original_path)
+        self.assertEqual(second["added"], 0)
+        self.assertEqual(second["updated"], 0)
+
+    def test_read_object_refreshes_index_after_external_edit(self) -> None:
+        n1, rel_path = self.runtime.vault.create_note(
+            title="Editable Externally",
+            content="Initial content before edit",
+        )
+        disk_path = self.runtime.settings.vault_path / rel_path
+        updated_text = disk_path.read_text(encoding="utf-8").replace(
+            "Initial content before edit",
+            "Updated content with brandnewkeyword123",
+        )
+        disk_path.write_text(updated_text, encoding="utf-8")
+        st = disk_path.stat()
+        os.utime(disk_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        fetched, fetched_path = self.runtime.vault.read_object(n1.id)
+        self.assertEqual(fetched.id, n1.id)
+        self.assertEqual(fetched_path, rel_path)
+        results = self.runtime.index.search("brandnewkeyword123")
+        self.assertEqual([item.id for item in results], [n1.id])

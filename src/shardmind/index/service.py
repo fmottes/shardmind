@@ -3,17 +3,164 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 from pathlib import Path
 
 from shardmind.models import Note, ObjectRecord, PaperCard, SearchResult
 from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
 from shardmind.vault.ids import slugify
 
+SCHEMA_VERSION = 2
+
+
+def _quote_identifier(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _drop_existing_schema(connection: sqlite3.Connection) -> None:
+    """Drop all non-internal SQLite objects so the derived index can be recreated cleanly."""
+    for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger'"
+    ).fetchall():
+        connection.execute(f"DROP TRIGGER IF EXISTS {_quote_identifier(str(name))}")
+    for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'view'"
+    ).fetchall():
+        connection.execute(f"DROP VIEW IF EXISTS {_quote_identifier(str(name))}")
+    for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master "
+        "WHERE type = 'table' AND UPPER(COALESCE(sql, '')) LIKE 'CREATE VIRTUAL TABLE%'"
+    ).fetchall():
+        connection.execute(f"DROP TABLE IF EXISTS {_quote_identifier(str(name))}")
+    for (name,) in connection.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+    ).fetchall():
+        connection.execute(f"DROP TABLE IF EXISTS {_quote_identifier(str(name))}")
+
+
+_CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS documents (
+        id TEXT PRIMARY KEY,
+        type TEXT NOT NULL,
+        title TEXT NOT NULL,
+        path TEXT NOT NULL,
+        tags TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        normalized_title TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        citekey TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT '',
+        year INTEGER,
+        mtime_ns INTEGER NOT NULL DEFAULT 0,
+        size INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS documents_paper_citekey_unique
+    ON documents(citekey)
+    WHERE type = 'paper-card' AND citekey != ''
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_type_updated_idx
+    ON documents(type, updated_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_updated_idx
+    ON documents(updated_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_path_idx
+    ON documents(path)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_paper_title_idx
+    ON documents(normalized_title)
+    WHERE type = 'paper-card' AND normalized_title != ''
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS documents_paper_url_idx
+    ON documents(url)
+    WHERE type = 'paper-card' AND url != ''
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS chunks (
+        chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        document_id TEXT NOT NULL,
+        section_name TEXT NOT NULL,
+        content TEXT NOT NULL,
+        FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS chunks_document_id_idx
+    ON chunks(document_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS tags (
+        document_id TEXT NOT NULL,
+        tag TEXT NOT NULL,
+        FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS tags_document_id_idx
+    ON tags(document_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS tags_tag_nocase_doc_idx
+    ON tags(tag COLLATE NOCASE, document_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS embeddings (
+        document_id TEXT NOT NULL,
+        section_name TEXT NOT NULL,
+        vector BLOB,
+        FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS embeddings_document_id_idx
+    ON embeddings(document_id)
+    """,
+    """
+    CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+        document_id UNINDEXED,
+        section_name UNINDEXED,
+        content,
+        content='chunks',
+        content_rowid='chunk_id',
+        tokenize='porter unicode61'
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+        INSERT INTO chunks_fts(rowid, document_id, section_name, content)
+        VALUES (new.chunk_id, new.document_id, new.section_name, new.content);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+        INSERT INTO chunks_fts(chunks_fts, rowid, document_id, section_name, content)
+        VALUES ('delete', old.chunk_id, old.document_id, old.section_name, old.content);
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+        INSERT INTO chunks_fts(chunks_fts, rowid, document_id, section_name, content)
+        VALUES ('delete', old.chunk_id, old.document_id, old.section_name, old.content);
+        INSERT INTO chunks_fts(rowid, document_id, section_name, content)
+        VALUES (new.chunk_id, new.document_id, new.section_name, new.content);
+    END
+    """,
+)
+
 
 class IndexService:
     def __init__(self, sqlite_path: Path):
         self.sqlite_path = sqlite_path
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        self.needs_rebuild: bool = False
         self.connection: sqlite3.Connection | None = self._connect()
         self._initialize()
 
@@ -33,96 +180,120 @@ class IndexService:
 
     def _initialize(self) -> None:
         connection = self._require_connection()
-        with connection:
-            connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS documents (
-                    id TEXT PRIMARY KEY,
-                    type TEXT NOT NULL,
-                    title TEXT NOT NULL,
-                    path TEXT NOT NULL,
-                    tags TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    normalized_title TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    citekey TEXT NOT NULL DEFAULT ''
-                );
-
-                CREATE TABLE IF NOT EXISTS chunks (
-                    chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    document_id TEXT NOT NULL,
-                    section_name TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS tags (
-                    document_id TEXT NOT NULL,
-                    tag TEXT NOT NULL,
-                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
-                );
-
-                CREATE TABLE IF NOT EXISTS embeddings (
-                    document_id TEXT NOT NULL,
-                    section_name TEXT NOT NULL,
-                    vector BLOB,
-                    FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
-                );
-
-                CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-                    document_id UNINDEXED,
-                    section_name,
-                    content
-                );
-
-                """
+        prev_isolation_level = connection.isolation_level
+        needs_rebuild = False
+        fk_disabled = False
+        pre_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        connection.isolation_level = None
+        try:
+            if pre_version < SCHEMA_VERSION:
+                connection.execute("PRAGMA foreign_keys = OFF")
+                fk_disabled = True
+            connection.execute("BEGIN IMMEDIATE")
+            current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+            documents_exists = (
+                connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
+                ).fetchone()
+                is not None
             )
-            self._ensure_document_columns()
-            connection.execute(
-                """
-                CREATE UNIQUE INDEX IF NOT EXISTS documents_paper_citekey_unique
-                ON documents(citekey)
-                WHERE type = 'paper-card' AND citekey != ''
-                """
-            )
-
-    def _ensure_document_columns(self) -> None:
-        connection = self._require_connection()
-        columns = {
-            row["name"] for row in connection.execute("PRAGMA table_info(documents)").fetchall()
-        }
-        missing = {
-            "normalized_title": (
-                "ALTER TABLE documents ADD COLUMN normalized_title TEXT NOT NULL DEFAULT ''"
-            ),
-            "url": "ALTER TABLE documents ADD COLUMN url TEXT NOT NULL DEFAULT ''",
-            "citekey": "ALTER TABLE documents ADD COLUMN citekey TEXT NOT NULL DEFAULT ''",
-        }
-        for column, statement in missing.items():
-            if column not in columns:
+            if current_version < SCHEMA_VERSION:
+                if documents_exists:
+                    row_count = int(
+                        connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0]
+                    )
+                    needs_rebuild = row_count > 0
+                _drop_existing_schema(connection)
+            for statement in _CREATE_SCHEMA_STATEMENTS:
                 connection.execute(statement)
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+        finally:
+            connection.isolation_level = prev_isolation_level
+            if fk_disabled:
+                connection.execute("PRAGMA foreign_keys = ON")
+        self.needs_rebuild = needs_rebuild
 
-    def reindex_note(self, note: Note, path: str) -> None:
-        self.reindex_object(note, path)
+    def reindex_note(
+        self,
+        note: Note,
+        path: str,
+        *,
+        mtime_ns: int = 0,
+        size: int = 0,
+    ) -> None:
+        self.reindex_object(note, path, mtime_ns=mtime_ns, size=size)
 
-    def reindex_object(self, record: ObjectRecord, path: str) -> None:
+    def reindex_object(
+        self,
+        record: ObjectRecord,
+        path: str,
+        *,
+        mtime_ns: int = 0,
+        size: int = 0,
+    ) -> None:
         tags = list(record.tags)
         chunks = self._chunks_for_object(record)
         metadata = self._document_metadata(record)
         connection = self._require_connection()
         with connection:
-            self._upsert_object(connection, record, path, tags, chunks, metadata)
+            self._upsert_object(
+                connection,
+                record,
+                path,
+                tags,
+                chunks,
+                metadata,
+                mtime_ns=mtime_ns,
+                size=size,
+            )
 
-    def rebuild(self, records: list[tuple[ObjectRecord, str]]) -> None:
+    def rebuild(
+        self,
+        records: Sequence[tuple[ObjectRecord, str] | tuple[ObjectRecord, str, int, int]],
+    ) -> list[str]:
         connection = self._require_connection()
+        seen_ids: set[str] = set()
+        seen_citekeys: set[str] = set()
+        skipped_duplicate_paths: list[str] = []
         with connection:
-            connection.execute("DELETE FROM chunks_fts")
             connection.execute("DELETE FROM documents")
-            for record, path in records:
+            for item in records:
+                if len(item) == 2:
+                    record, path = item
+                    mtime_ns = 0
+                    size = 0
+                else:
+                    record, path, mtime_ns, size = item
+                if record.id in seen_ids:
+                    skipped_duplicate_paths.append(path)
+                    continue
+                if isinstance(record, PaperCard) and record.citekey:
+                    if record.citekey in seen_citekeys:
+                        skipped_duplicate_paths.append(path)
+                        continue
+                    seen_citekeys.add(record.citekey)
                 tags = list(record.tags)
                 chunks = self._chunks_for_object(record)
                 metadata = self._document_metadata(record)
-                self._upsert_object(connection, record, path, tags, chunks, metadata)
+                seen_ids.add(record.id)
+                self._upsert_object(
+                    connection,
+                    record,
+                    path,
+                    tags,
+                    chunks,
+                    metadata,
+                    mtime_ns=mtime_ns,
+                    size=size,
+                    clear_existing=False,
+                )
+        self.needs_rebuild = False
+        return skipped_duplicate_paths
 
     def remove_object(self, document_id: str) -> None:
         connection = self._require_connection()
@@ -143,13 +314,51 @@ class IndexService:
             return None
         return str(row["path"])
 
-    def find_duplicate_paper_card(
+    def get_document_stat(self, document_id: str) -> tuple[str, int, int] | None:
+        row = (
+            self._require_connection()
+            .execute(
+                "SELECT path, mtime_ns, size FROM documents WHERE id = ?",
+                (document_id,),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return (str(row["path"]), int(row["mtime_ns"]), int(row["size"]))
+
+    def get_id_by_path(self, path: str) -> str | None:
+        row = (
+            self._require_connection()
+            .execute(
+                "SELECT id FROM documents WHERE path = ?",
+                (path,),
+            )
+            .fetchone()
+        )
+        if row is None:
+            return None
+        return str(row["id"])
+
+    def get_all_document_stats(self) -> dict[str, tuple[str, int, int]]:
+        rows = (
+            self._require_connection()
+            .execute("SELECT id, path, mtime_ns, size FROM documents")
+            .fetchall()
+        )
+        return {
+            str(row["path"]): (str(row["id"]), int(row["mtime_ns"]), int(row["size"]))
+            for row in rows
+        }
+
+    def find_duplicate_paper_cards(
         self,
         *,
         normalized_title: str = "",
         url: str = "",
         citekey: str = "",
-    ) -> str | None:
+        exclude_id: str | None = None,
+    ) -> list[str]:
         clauses: list[str] = []
         params: list[object] = []
         if normalized_title:
@@ -162,48 +371,87 @@ class IndexService:
             clauses.append("citekey = ?")
             params.append(citekey)
         if not clauses:
-            return None
-        row = (
+            return []
+        exclude_clause = ""
+        if exclude_id is not None:
+            exclude_clause = "AND id != ?"
+            params.append(exclude_id)
+        rows = (
             self._require_connection()
             .execute(
                 f"""
-            SELECT id
-            FROM documents
-            WHERE type = 'paper-card' AND ({" OR ".join(clauses)})
-            ORDER BY updated_at DESC
-            LIMIT 1
-            """,
+                SELECT id
+                FROM documents
+                WHERE type = 'paper-card' AND ({" OR ".join(clauses)})
+                {exclude_clause}
+                ORDER BY updated_at DESC
+                """,
                 params,
             )
-            .fetchone()
+            .fetchall()
         )
-        if row is None:
-            return None
-        return str(row["id"])
+        return [str(row["id"]) for row in rows]
+
+    def find_duplicate_paper_card(
+        self,
+        *,
+        normalized_title: str = "",
+        url: str = "",
+        citekey: str = "",
+        exclude_id: str | None = None,
+    ) -> str | None:
+        matches = self.find_duplicate_paper_cards(
+            normalized_title=normalized_title,
+            url=url,
+            citekey=citekey,
+            exclude_id=exclude_id,
+        )
+        return matches[0] if matches else None
 
     def list_objects(
         self,
         object_type: str | None = None,
         path_scope: str | None = None,
         limit: int = 50,
+        *,
+        offset: int = 0,
+        status: str | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
     ) -> list[dict[str, object]]:
-        clauses = []
+        clauses: list[str] = []
         params: list[object] = []
         if object_type:
             clauses.append("type = ?")
             params.append(object_type)
         if path_scope:
-            clauses.append("path LIKE ?")
-            params.append(f"{path_scope}%")
+            scoped = self._path_scope_clause(path_scope)
+            if scoped is not None:
+                clause, scope_params = scoped
+                clauses.append(clause)
+                params.extend(scope_params)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if year is not None:
+            clauses.append("year = ?")
+            params.append(year)
+        if year_min is not None:
+            clauses.append("year >= ?")
+            params.append(year_min)
+        if year_max is not None:
+            clauses.append("year <= ?")
+            params.append(year_max)
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
-            SELECT id, type, title, path, updated_at
+            SELECT id, type, title, path, updated_at, status, year, mtime_ns, size
             FROM documents
             {where_clause}
             ORDER BY updated_at DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
         """
-        params.append(limit)
+        params.extend([limit, offset])
         rows = self._require_connection().execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
@@ -219,20 +467,54 @@ class IndexService:
             clauses.append("d.type = ?")
             params.append(object_type)
         if path_scope:
-            clauses.append("d.path LIKE ?")
-            params.append(f"{path_scope}%")
+            scoped = self._path_scope_clause(path_scope, column="d.path")
+            if scoped is not None:
+                clause, scope_params = scoped
+                clauses.append(clause)
+                params.extend(scope_params)
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
             SELECT DISTINCT t.tag AS tag
             FROM tags t
             JOIN documents d ON d.id = t.document_id
             {where_clause}
-            ORDER BY t.tag COLLATE NOCASE
+            ORDER BY t.tag COLLATE NOCASE, t.tag
             LIMIT ?
         """
         params.append(limit)
         rows = self._require_connection().execute(query, params).fetchall()
         return [str(row["tag"]) for row in rows]
+
+    def list_tag_counts(
+        self,
+        object_type: str | None = None,
+        path_scope: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, object]]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if object_type:
+            clauses.append("d.type = ?")
+            params.append(object_type)
+        if path_scope:
+            scoped = self._path_scope_clause(path_scope, column="d.path")
+            if scoped is not None:
+                clause, scope_params = scoped
+                clauses.append(clause)
+                params.extend(scope_params)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        query = f"""
+            SELECT t.tag AS tag, COUNT(DISTINCT t.document_id) AS count
+            FROM tags t
+            JOIN documents d ON d.id = t.document_id
+            {where_clause}
+            GROUP BY t.tag
+            ORDER BY t.tag COLLATE NOCASE, t.tag
+            LIMIT ?
+        """
+        params.append(limit)
+        rows = self._require_connection().execute(query, params).fetchall()
+        return [{"tag": str(row["tag"]), "count": int(row["count"])} for row in rows]
 
     def list_tag_references(
         self,
@@ -245,15 +527,23 @@ class IndexService:
             clauses.append("d.type = ?")
             params.append(object_type)
         if path_scope:
-            clauses.append("d.path LIKE ?")
-            params.append(f"{path_scope}%")
+            scoped = self._path_scope_clause(path_scope, column="d.path")
+            if scoped is not None:
+                clause, scope_params = scoped
+                clauses.append(clause)
+                params.extend(scope_params)
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
-            SELECT t.tag AS tag, d.id AS id, d.path AS path
+            SELECT
+                t.tag AS tag,
+                d.id AS id,
+                d.path AS path,
+                d.mtime_ns AS mtime_ns,
+                d.size AS size
             FROM tags t
             JOIN documents d ON d.id = t.document_id
             {where_clause}
-            ORDER BY t.tag COLLATE NOCASE, d.updated_at DESC
+            ORDER BY t.tag COLLATE NOCASE, t.tag, d.updated_at DESC
         """
         rows = self._require_connection().execute(query, params).fetchall()
         return [dict(row) for row in rows]
@@ -265,52 +555,141 @@ class IndexService:
         path_scope: str | None = None,
         top_k: int = 10,
         tags: list[str] | None = None,
+        *,
+        status: str | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        offset: int = 0,
     ) -> list[SearchResult]:
-        filters = []
-        params: list[object] = [query]
+        fts_query = self._build_fts_query(query)
+        if not fts_query:
+            return []
+        filters: list[str] = []
+        params: list[object] = [fts_query]
         if object_types:
             placeholders = ", ".join(["?"] * len(object_types))
             filters.append(f"d.type IN ({placeholders})")
             params.extend(object_types)
         if path_scope:
-            filters.append("d.path LIKE ?")
-            params.append(f"{path_scope}%")
+            scoped = self._path_scope_clause(path_scope, column="d.path")
+            if scoped is not None:
+                clause, scope_params = scoped
+                filters.append(clause)
+                params.extend(scope_params)
         for index, tag in enumerate(tags or []):
             alias = f"t{index}"
             filters.append(
                 "EXISTS ("
                 f"SELECT 1 FROM tags {alias} "
                 f"WHERE {alias}.document_id = d.id "
-                f"AND LOWER({alias}.tag) = LOWER(?)"
+                f"AND {alias}.tag = ? COLLATE NOCASE"
                 ")"
             )
             params.append(tag)
+        if status is not None:
+            filters.append("d.status = ?")
+            params.append(status)
+        if year is not None:
+            filters.append("d.year = ?")
+            params.append(year)
+        if year_min is not None:
+            filters.append("d.year >= ?")
+            params.append(year_min)
+        if year_max is not None:
+            filters.append("d.year <= ?")
+            params.append(year_max)
         where_clause = f"AND {' AND '.join(filters)}" if filters else ""
         sql = f"""
-            SELECT
-                d.id,
-                d.type,
-                d.title,
-                d.path,
-                d.tags,
-                chunks_fts.section_name AS section_name,
-                chunks_fts.content AS content,
-                snippet(chunks_fts, 2, '', '', '...', 24) AS snippet,
-                bm25(chunks_fts) AS rank
-            FROM chunks_fts
-            JOIN documents d ON d.id = chunks_fts.document_id
-            WHERE chunks_fts MATCH ?
-            {where_clause}
-            ORDER BY rank
-            LIMIT ?
+            WITH matched AS MATERIALIZED (
+                SELECT
+                    d.id,
+                    d.type,
+                    d.title,
+                    d.path,
+                    d.tags,
+                    chunks_fts.section_name AS section_name,
+                    chunks_fts.content AS content,
+                    snippet(chunks_fts, 2, '', '', '...', 24) AS snippet,
+                    bm25(chunks_fts) * CASE chunks_fts.section_name
+                        WHEN 'Title' THEN 2.0
+                        WHEN 'Citekey' THEN 2.0
+                        WHEN 'Authors' THEN 1.5
+                        WHEN 'Summary' THEN 1.3
+                        ELSE 1.0
+                    END AS rank
+                FROM chunks_fts
+                JOIN documents d ON d.id = chunks_fts.document_id
+                WHERE chunks_fts MATCH ?
+                {where_clause}
+            ),
+            top_docs AS (
+                SELECT id, MIN(rank) AS best_rank
+                FROM matched
+                GROUP BY id
+                ORDER BY best_rank ASC
+                LIMIT ? OFFSET ?
+            )
+            SELECT m.*
+            FROM matched m
+            JOIN top_docs td ON td.id = m.id
+            ORDER BY td.best_rank ASC, m.rank ASC
         """
-        params.append(max(top_k * 10, 25))
-        rows = self._require_connection().execute(sql, params).fetchall()
+        params.extend([top_k, offset])
+        try:
+            rows = self._require_connection().execute(sql, params).fetchall()
+        except sqlite3.OperationalError as exc:
+            message = str(exc).lower()
+            if "fts5" in message or "malformed match" in message:
+                return []
+            raise
         return self._collapse_results(rows, top_k)
+
+    def _path_scope_clause(
+        self,
+        path_scope: str,
+        column: str = "path",
+    ) -> tuple[str, list[object]] | None:
+        normalized = path_scope.strip().rstrip("/")
+        if not normalized:
+            return None
+        escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        return (f"({column} = ? OR {column} LIKE ? ESCAPE '\\')", [normalized, f"{escaped}/%"])
+
+    def _build_fts_query(self, raw_query: str) -> str:
+        terms: list[str] = []
+        length = len(raw_query)
+        i = 0
+        while i < length:
+            if raw_query[i].isspace():
+                i += 1
+                continue
+            if raw_query[i] == '"':
+                close_idx = raw_query.find('"', i + 1)
+                if close_idx == -1:
+                    i += 1
+                    continue
+                phrase = raw_query[i + 1 : close_idx].strip()
+                if phrase:
+                    terms.append(phrase)
+                i = close_idx + 1
+                continue
+            start = i
+            while i < length and not raw_query[i].isspace() and raw_query[i] != '"':
+                i += 1
+            token = raw_query[start:i].strip()
+            if token:
+                terms.append(token)
+        if not terms:
+            return ""
+        parts: list[str] = []
+        for term in terms:
+            escaped = term.replace('"', '""')
+            parts.append(f'"{escaped}"')
+        return " ".join(parts)
 
     def _delete_object_rows(self, connection: sqlite3.Connection, document_id: str) -> None:
         connection.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
-        connection.execute("DELETE FROM chunks_fts WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM tags WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM embeddings WHERE document_id = ?", (document_id,))
 
@@ -321,15 +700,21 @@ class IndexService:
         path: str,
         tags: list[str],
         chunks: list[tuple[str, str]],
-        metadata: dict[str, str],
+        metadata: dict[str, object],
+        *,
+        mtime_ns: int = 0,
+        size: int = 0,
+        clear_existing: bool = True,
     ) -> None:
-        self._delete_object_rows(connection, record.id)
+        if clear_existing:
+            self._delete_object_rows(connection, record.id)
         connection.execute(
             """
             INSERT INTO documents(
-                id, type, title, path, tags, updated_at, normalized_title, url, citekey
+                id, type, title, path, tags, updated_at,
+                normalized_title, url, citekey, status, year, mtime_ns, size
             )
-            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 type = excluded.type,
                 title = excluded.title,
@@ -338,7 +723,11 @@ class IndexService:
                 updated_at = excluded.updated_at,
                 normalized_title = excluded.normalized_title,
                 url = excluded.url,
-                citekey = excluded.citekey
+                citekey = excluded.citekey,
+                status = excluded.status,
+                year = excluded.year,
+                mtime_ns = excluded.mtime_ns,
+                size = excluded.size
             """,
             (
                 record.id,
@@ -350,21 +739,21 @@ class IndexService:
                 metadata["normalized_title"],
                 metadata["url"],
                 metadata["citekey"],
+                metadata["status"],
+                metadata["year"],
+                mtime_ns,
+                size,
             ),
         )
-        for tag in tags:
-            connection.execute(
+        if tags:
+            connection.executemany(
                 "INSERT INTO tags(document_id, tag) VALUES (?, ?)",
-                (record.id, tag),
+                [(record.id, tag) for tag in tags],
             )
-        for section_name, content in chunks:
-            connection.execute(
+        if chunks:
+            connection.executemany(
                 "INSERT INTO chunks(document_id, section_name, content) VALUES (?, ?, ?)",
-                (record.id, section_name, content),
-            )
-            connection.execute(
-                "INSERT INTO chunks_fts(document_id, section_name, content) VALUES (?, ?, ?)",
-                (record.id, section_name, content),
+                [(record.id, section_name, content) for section_name, content in chunks],
             )
 
     def _require_connection(self) -> sqlite3.Connection:
@@ -372,14 +761,22 @@ class IndexService:
             raise RuntimeError("IndexService connection is closed.")
         return self.connection
 
-    def _document_metadata(self, record: ObjectRecord) -> dict[str, str]:
+    def _document_metadata(self, record: ObjectRecord) -> dict[str, object]:
         if isinstance(record, PaperCard):
             return {
                 "normalized_title": slugify(record.title),
                 "url": record.url,
                 "citekey": record.citekey,
+                "status": record.status,
+                "year": record.year,
             }
-        return {"normalized_title": "", "url": "", "citekey": ""}
+        return {
+            "normalized_title": "",
+            "url": "",
+            "citekey": "",
+            "status": "",
+            "year": None,
+        }
 
     def _chunks_for_object(self, record: ObjectRecord) -> list[tuple[str, str]]:
         chunks: list[tuple[str, str]] = [("Title", record.title)]
@@ -387,6 +784,8 @@ class IndexService:
             if record.sections.content.strip():
                 chunks.append(("Content", record.sections.content.strip()))
             return chunks
+        if record.citekey.strip():
+            chunks.append(("Citekey", record.citekey.strip()))
         if record.authors:
             chunks.append(("Authors", ", ".join(record.authors)))
         if record.year is not None:
@@ -440,4 +839,5 @@ class IndexService:
         return [tag for tag in encoded.strip("|").split("|") if tag]
 
     def _score(self, rank: float) -> float:
-        return 1.0 / (1.0 + abs(rank))
+        magnitude = max(0.0, -rank)
+        return magnitude / (1.0 + magnitude)

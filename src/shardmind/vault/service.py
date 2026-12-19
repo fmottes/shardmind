@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
@@ -27,7 +29,7 @@ from shardmind.models import (
 from shardmind.obsidian_tags import normalize_tag_list
 from shardmind.paper_cards import ENRICHABLE_PAPER_CARD_SECTIONS
 from shardmind.schemas import SchemaStore
-from shardmind.vault.bootstrap import bootstrap_vault
+from shardmind.vault.bootstrap import VAULT_DIRS, bootstrap_vault
 from shardmind.vault.ids import note_id, paper_card_id, short_id, slugify
 from shardmind.vault.markdown import (
     parse_object,
@@ -42,6 +44,7 @@ NON_OBJECT_ROOTS = {"assets", "system"}
 PAPER_CARD_ROOT = PurePosixPath("library/papers")
 CITEKEY_PATTERN = re.compile(r"^[a-z]+[0-9]{4}[a-z0-9]+$")
 SAFE_PAPER_CARD_METADATA_FIELDS = {
+    "title",
     "authors",
     "year",
     "source",
@@ -60,10 +63,15 @@ class VaultService:
         vault_path: Path,
         schema_store: SchemaStore,
         index: IndexService | None = None,
+        default_note_destination: str = "inbox",
     ):
+        candidate = (default_note_destination or "inbox").strip().lower()
+        if candidate not in DESTINATIONS:
+            raise InvalidInputError(f"Unsupported note destination '{candidate}'.")
         self.vault_path = vault_path
         self.schema_store = schema_store
         self.index = index
+        self.default_note_destination = candidate
         bootstrap_vault(vault_path)
 
     def create_note(
@@ -81,7 +89,7 @@ class VaultService:
             raise InvalidInputError("destination and relative_path are mutually exclusive.")
         destination_name = self._normalize_destination(destination)
         now = self._now()
-        normalized_title = (title or self._title_from_content(content)).strip()
+        normalized_title = (title or "").strip() or self._title_from_content(content)
         object_id = note_id()
         note = Note(
             id=object_id,
@@ -120,11 +128,13 @@ class VaultService:
         created_from: str = "mcp",
     ) -> tuple[PaperCard, str]:
         normalized_sections = self._normalize_created_paper_card_sections(sections)
+        clean_title = (title or "").strip()
+        clean_url = (url or "").strip()
         if not any(
             value
             for value in (
-                title,
-                url,
+                clean_title,
+                clean_url,
                 normalized_sections.summary,
                 normalized_sections.main_claims,
                 normalized_sections.why_relevant,
@@ -134,17 +144,8 @@ class VaultService:
             )
         ):
             raise InvalidInputError("At least one of title, url, or sections must be provided.")
-        canonical_title = (title or self._paper_card_title(normalized_sections.notes, url)).strip()
+        canonical_title = clean_title or self._paper_card_title(normalized_sections, clean_url)
         normalized_citekey = self._normalize_citekey(citekey)
-        duplicate_of = self._duplicate_paper_card_id(
-            canonical_title,
-            (url or "").strip(),
-            normalized_citekey,
-        )
-        if duplicate_of is not None:
-            raise DuplicateObjectError(
-                "A paper card with matching title, URL, or citekey already exists."
-            )
         now = self._now()
         object_id = paper_card_id()
         paper_card = PaperCard(
@@ -153,7 +154,7 @@ class VaultService:
             authors=list(self._normalize_paper_card_metadata_value("authors", authors or [])),
             year=self._normalize_paper_card_metadata_value("year", year),
             source=str(self._normalize_paper_card_metadata_value("source", source or "")),
-            url=str(self._normalize_paper_card_metadata_value("url", url or "")),
+            url=str(self._normalize_paper_card_metadata_value("url", clean_url)),
             citekey=normalized_citekey,
             tags=list(self._normalize_paper_card_metadata_value("tags", tags or [])),
             status=str(self._normalize_paper_card_metadata_value("status", status or "unread")),
@@ -163,6 +164,15 @@ class VaultService:
             sections=normalized_sections,
         )
         self.schema_store.validate_paper_card(paper_card)
+        duplicate_of = self._duplicate_paper_card_id(
+            paper_card.title,
+            paper_card.url,
+            paper_card.citekey,
+        )
+        if duplicate_of is not None:
+            raise DuplicateObjectError(
+                "A paper card with matching title, URL, or citekey already exists."
+            )
         target_relative_path = self._paper_card_create_path(
             title=normalized_citekey or canonical_title,
             object_id=object_id,
@@ -200,50 +210,181 @@ class VaultService:
         self.log_write("shardmind.append_to_note", note.id, "append", True, relative_path)
         return note, relative_path
 
-    def update_note(
+    def update_note_with_report(
         self,
         note_id_value: str,
         *,
         sections: dict[str, str] | None = None,
         metadata: dict[str, object] | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
         mode: str = "refresh",
-    ) -> tuple[Note, str]:
+    ) -> tuple[Note, str, bool, list[str], list[str]]:
         if mode not in EDIT_MODES:
             raise InvalidInputError("mode must be one of: fill-empty, refresh.")
+        if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
+            raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
         note, relative_path = self.read_note(note_id_value)
         changed = False
+        updated_fields: list[str] = []
+        skipped_fields: list[str] = []
         for section_name, value in (sections or {}).items():
             if section_name != "content":
                 raise InvalidInputError(f"Unsupported note section '{section_name}'.")
             if not isinstance(value, str):
                 raise InvalidInputError("Note section patches must be strings.")
             current_value = note.sections.content
-            next_value = self._merge_field(current_value, value.strip(), mode)
+            field_label = f"sections.{section_name}"
+            if mode == "fill-empty" and not self._is_empty(current_value):
+                skipped_fields.append(field_label)
+                continue
+            next_value = value.strip()
             if next_value != current_value:
-                note.sections.content = str(next_value)
+                note.sections.content = next_value
                 changed = True
+                updated_fields.append(field_label)
         for field_name, value in (metadata or {}).items():
             if field_name not in SAFE_NOTE_METADATA_FIELDS:
                 raise InvalidInputError(f"Unsupported note metadata field '{field_name}'.")
             normalized_value = self._normalize_note_metadata_value(field_name, value)
             current_value = getattr(note, field_name)
-            next_value = self._merge_field(current_value, normalized_value, mode)
-            if next_value != current_value:
-                setattr(note, field_name, next_value)
+            field_label = f"metadata.{field_name}"
+            if mode == "fill-empty" and not self._is_empty(current_value):
+                skipped_fields.append(field_label)
+                continue
+            if normalized_value != current_value:
+                setattr(note, field_name, normalized_value)
                 changed = True
+                updated_fields.append(field_label)
+        if add_tags is not None or remove_tags is not None:
+            next_tags = self._apply_tag_deltas(
+                note.tags,
+                add_tags=add_tags,
+                remove_tags=remove_tags,
+            )
+            if next_tags != note.tags:
+                note.tags = next_tags
+                changed = True
+                if "metadata.tags" not in updated_fields:
+                    updated_fields.append("metadata.tags")
         if changed:
             note.updated_at = self._timestamp(self._now())
             self.schema_store.validate_note(note)
             self._write_object(relative_path, render_note(note))
             self._reindex_if_available(note, relative_path)
-        self.log_write(
-            "shardmind.edit_note",
-            note.id,
-            "update",
-            True,
-            relative_path,
+            self.log_write(
+                "shardmind.edit_note",
+                note.id,
+                "update",
+                True,
+                relative_path,
+            )
+        return note, relative_path, changed, updated_fields, skipped_fields
+
+    def update_note(
+        self,
+        note_id_value: str,
+        *,
+        sections: dict[str, str] | None = None,
+        metadata: dict[str, object] | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        mode: str = "refresh",
+    ) -> tuple[Note, str]:
+        note, relative_path, _, _, _ = self.update_note_with_report(
+            note_id_value,
+            sections=sections,
+            metadata=metadata,
+            add_tags=add_tags,
+            remove_tags=remove_tags,
+            mode=mode,
         )
         return note, relative_path
+
+    def update_paper_card_with_report(
+        self,
+        paper_card_id_value: str,
+        *,
+        sections: dict[str, str] | None = None,
+        metadata: dict[str, object] | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
+        mode: str = "fill-empty",
+    ) -> tuple[PaperCard, str, bool, list[str], list[str]]:
+        if mode not in EDIT_MODES:
+            raise InvalidInputError("mode must be one of: fill-empty, refresh.")
+        if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
+            raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
+        paper_card, relative_path = self.read_paper_card(paper_card_id_value)
+        changed = False
+        identity_changed = False
+        updated_fields: list[str] = []
+        skipped_fields: list[str] = []
+        for section_name, value in (sections or {}).items():
+            if section_name not in ENRICHABLE_PAPER_CARD_SECTIONS:
+                raise InvalidInputError(f"Unsupported paper card section '{section_name}'.")
+            if not isinstance(value, str):
+                raise InvalidInputError("Paper card section patches must be strings.")
+            current_value = getattr(paper_card.sections, section_name)
+            field_label = f"sections.{section_name}"
+            if mode == "fill-empty" and not self._is_empty(current_value):
+                skipped_fields.append(field_label)
+                continue
+            next_value = value.strip()
+            if next_value != current_value:
+                setattr(paper_card.sections, section_name, next_value)
+                changed = True
+                updated_fields.append(field_label)
+        for field_name, value in (metadata or {}).items():
+            if field_name not in SAFE_PAPER_CARD_METADATA_FIELDS:
+                raise InvalidInputError(f"Unsupported paper card metadata field '{field_name}'.")
+            normalized_value = self._normalize_paper_card_metadata_value(field_name, value)
+            current_value = getattr(paper_card, field_name)
+            field_label = f"metadata.{field_name}"
+            if mode == "fill-empty" and not self._is_empty(current_value):
+                skipped_fields.append(field_label)
+                continue
+            if normalized_value != current_value:
+                setattr(paper_card, field_name, normalized_value)
+                changed = True
+                updated_fields.append(field_label)
+                if field_name in {"title", "url", "citekey"}:
+                    identity_changed = True
+        if add_tags is not None or remove_tags is not None:
+            next_tags = self._apply_tag_deltas(
+                paper_card.tags,
+                add_tags=add_tags,
+                remove_tags=remove_tags,
+            )
+            if next_tags != paper_card.tags:
+                paper_card.tags = next_tags
+                changed = True
+                if "metadata.tags" not in updated_fields:
+                    updated_fields.append("metadata.tags")
+        if changed:
+            paper_card.updated_at = self._timestamp(self._now())
+            self.schema_store.validate_paper_card(paper_card)
+            if identity_changed:
+                duplicate_of = self._duplicate_paper_card_id(
+                    paper_card.title,
+                    paper_card.url,
+                    paper_card.citekey,
+                    exclude_id=paper_card.id,
+                )
+                if duplicate_of is not None:
+                    raise DuplicateObjectError(
+                        "A paper card with matching title, URL, or citekey already exists."
+                    )
+            self._write_object(relative_path, render_paper_card(paper_card))
+            self._reindex_if_available(paper_card, relative_path)
+            self.log_write(
+                "shardmind.edit_paper_card",
+                paper_card.id,
+                "update",
+                True,
+                relative_path,
+            )
+        return paper_card, relative_path, changed, updated_fields, skipped_fields
 
     def update_paper_card_sections(
         self,
@@ -251,42 +392,17 @@ class VaultService:
         *,
         sections: dict[str, str] | None = None,
         metadata: dict[str, object] | None = None,
+        add_tags: list[str] | None = None,
+        remove_tags: list[str] | None = None,
         mode: str = "fill-empty",
     ) -> tuple[PaperCard, str]:
-        if mode not in EDIT_MODES:
-            raise InvalidInputError("mode must be one of: fill-empty, refresh.")
-        paper_card, relative_path = self.read_paper_card(paper_card_id_value)
-        changed = False
-        for section_name, value in (sections or {}).items():
-            if section_name not in ENRICHABLE_PAPER_CARD_SECTIONS:
-                raise InvalidInputError(f"Unsupported paper card section '{section_name}'.")
-            if not isinstance(value, str):
-                raise InvalidInputError("Paper card section patches must be strings.")
-            current_value = getattr(paper_card.sections, section_name)
-            next_value = self._merge_field(current_value, value.strip(), mode)
-            if next_value != current_value:
-                setattr(paper_card.sections, section_name, next_value)
-                changed = True
-        for field_name, value in (metadata or {}).items():
-            if field_name not in SAFE_PAPER_CARD_METADATA_FIELDS:
-                raise InvalidInputError(f"Unsupported paper card metadata field '{field_name}'.")
-            normalized_value = self._normalize_paper_card_metadata_value(field_name, value)
-            current_value = getattr(paper_card, field_name)
-            next_value = self._merge_field(current_value, normalized_value, mode)
-            if next_value != current_value:
-                setattr(paper_card, field_name, next_value)
-                changed = True
-        if changed:
-            paper_card.updated_at = self._timestamp(self._now())
-            self.schema_store.validate_paper_card(paper_card)
-            self._write_object(relative_path, render_paper_card(paper_card))
-            self._reindex_if_available(paper_card, relative_path)
-        self.log_write(
-            "shardmind.edit_paper_card",
-            paper_card.id,
-            "update",
-            True,
-            relative_path,
+        paper_card, relative_path, _, _, _ = self.update_paper_card_with_report(
+            paper_card_id_value,
+            sections=sections,
+            metadata=metadata,
+            add_tags=add_tags,
+            remove_tags=remove_tags,
+            mode=mode,
         )
         return paper_card, relative_path
 
@@ -297,14 +413,27 @@ class VaultService:
                 reconciled = self.reconcile_index_entry(object_id, indexed_path)
                 if reconciled is not None:
                     return reconciled
+                raise NotFoundError(f"No object found for id '{object_id}'.")
         scanned = self._scan_for_object(object_id)
         if scanned is not None:
-            if self.index is not None:
-                self.index.reindex_object(scanned[0], scanned[1])
+            self._try_reindex_if_available(scanned[0], scanned[1])
             return scanned
-        if self.index is not None and self.index.get_path(object_id) is not None:
-            self.index.remove_object(object_id)
         raise NotFoundError(f"No object found for id '{object_id}'.")
+
+    def read_object_by_path(self, relative_path: str) -> tuple[ObjectRecord, str]:
+        normalized = self._normalize_relative_path(relative_path)
+        expected_type = self._classify_relative_path(normalized)
+        if expected_type is None:
+            raise InvalidInputError(
+                "relative_path must stay under notes/, archive/, or library/ "
+                "(with paper cards under library/papers/)."
+            )
+        resolved = self._read_from_relative_path(normalized)
+        if resolved is None:
+            raise NotFoundError(f"No object found at path '{normalized}'.")
+        record, rel_path = resolved
+        self._try_reindex_if_available(record, rel_path)
+        return record, rel_path
 
     def read_note(self, note_id_value: str) -> tuple[Note, str]:
         record, relative_path = self.read_object(note_id_value)
@@ -321,6 +450,7 @@ class VaultService:
     def delete_object(self, object_id: str) -> tuple[ObjectRecord, str]:
         record, relative_path = self.read_object(object_id)
         target = self.vault_path / relative_path
+        self._ensure_within_vault(target, relative_path)
         try:
             target.unlink()
         except FileNotFoundError:
@@ -343,7 +473,9 @@ class VaultService:
             return record, current_relative_path
         source = self.vault_path / current_relative_path
         target = self.vault_path / target_relative_path
-        if target.exists():
+        self._ensure_within_vault(source, current_relative_path)
+        self._ensure_within_vault(target, target_relative_path)
+        if target.exists() and not (source.exists() and source.samefile(target)):
             raise DuplicateObjectError(f"An object already exists at '{target_relative_path}'.")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -352,9 +484,73 @@ class VaultService:
             raise WriteFailedError(
                 f"Could not move object from '{current_relative_path}' to '{target_relative_path}'."
             ) from exc
+        self._prune_empty_parent_dirs(
+            source.parent,
+            stop_dir=self._prune_stop_dir(current_relative_path),
+        )
         self._reindex_if_available(record, target_relative_path)
         self.log_write("shardmind.move_object", record.id, "move", True, target_relative_path)
         return record, target_relative_path
+
+    def build_vault_id_map(self) -> dict[str, tuple[ObjectRecord, str]]:
+        id_map: dict[str, tuple[ObjectRecord, str]] = {}
+        for path in self._object_paths():
+            parsed = self._safe_parse_object_path(path)
+            if parsed is None:
+                continue
+            record, rel_path = parsed
+            id_map[record.id] = (record, rel_path)
+        return id_map
+
+    def reconcile_index_entry_fast(
+        self,
+        object_id: str,
+        relative_path: str,
+        mtime_ns: int = 0,
+        size: int = 0,
+        *,
+        scan_cache: dict[str, tuple[ObjectRecord, str]] | None = None,
+        scan_cache_loader: Callable[[], dict[str, tuple[ObjectRecord, str]]] | None = None,
+    ) -> tuple[str, tuple[ObjectRecord, str] | None]:
+        target = self.vault_path / relative_path
+        within_vault = target.resolve().is_relative_to(self.vault_path.resolve())
+        if within_vault:
+            try:
+                st = target.stat()
+            except OSError:
+                st = None
+            if st is not None:
+                if mtime_ns > 0 and st.st_mtime_ns == mtime_ns and st.st_size == size:
+                    return ("fresh", None)
+                parsed = self._safe_parse_object_path(target)
+                if parsed is not None:
+                    record, rel_path = parsed
+                    if record.id == object_id:
+                        reindexed = self._try_reindex_if_available(
+                            record,
+                            rel_path,
+                            mtime_ns=st.st_mtime_ns,
+                            size=st.st_size,
+                        )
+                        return ("updated" if reindexed else "conflict", (record, rel_path))
+                    self._try_reindex_if_available(
+                        record,
+                        rel_path,
+                        mtime_ns=st.st_mtime_ns,
+                        size=st.st_size,
+                    )
+        if scan_cache is None and scan_cache_loader is not None:
+            scan_cache = scan_cache_loader()
+        if scan_cache is not None:
+            scanned = scan_cache.get(object_id)
+        else:
+            scanned = self._scan_for_object(object_id)
+        if scanned is not None:
+            reindexed = self._try_reindex_if_available(scanned[0], scanned[1])
+            return ("moved" if reindexed else "conflict", scanned)
+        if self.index is not None:
+            self.index.remove_object(object_id)
+        return ("deleted", None)
 
     def reconcile_index_entry(
         self,
@@ -364,11 +560,26 @@ class VaultService:
         indexed_record = self._read_from_relative_path(relative_path)
         if indexed_record is not None:
             if indexed_record[0].id == object_id:
+                if self.index is not None:
+                    stat = self.index.get_document_stat(object_id)
+                    cur_mtime, cur_size = self._stat_relative_path(relative_path)
+                    if (
+                        stat is None
+                        or stat[0] != relative_path
+                        or stat[1] != cur_mtime
+                        or stat[2] != cur_size
+                    ):
+                        self._try_reindex_if_available(
+                            indexed_record[0],
+                            relative_path,
+                            mtime_ns=cur_mtime,
+                            size=cur_size,
+                        )
                 return indexed_record
-            self._reindex_if_available(indexed_record[0], indexed_record[1])
+            self._try_reindex_if_available(indexed_record[0], indexed_record[1])
         scanned = self._scan_for_object(object_id)
         if scanned is not None:
-            self._reindex_if_available(scanned[0], scanned[1])
+            self._try_reindex_if_available(scanned[0], scanned[1])
             return scanned
         if self.index is not None:
             self.index.remove_object(object_id)
@@ -399,6 +610,116 @@ class VaultService:
             records.append(parsed)
         return records, skipped_paths
 
+    def list_indexable_objects_with_stats(
+        self,
+    ) -> tuple[list[tuple[ObjectRecord, str, int, int]], list[str]]:
+        records: list[tuple[ObjectRecord, str, int, int]] = []
+        skipped_paths: list[str] = []
+        for path in self._object_paths():
+            rel_path = path.relative_to(self.vault_path).as_posix()
+            try:
+                st = path.stat()
+            except OSError:
+                skipped_paths.append(rel_path)
+                continue
+            parsed = self._safe_parse_object_path(path)
+            if parsed is None:
+                skipped_paths.append(rel_path)
+                continue
+            record, parsed_rel_path = parsed
+            records.append((record, parsed_rel_path, st.st_mtime_ns, st.st_size))
+        return records, skipped_paths
+
+    def sync_index(self) -> dict[str, object]:
+        if self.index is None:
+            raise RuntimeError("IndexService is required for sync_index.")
+        disk_stats: dict[str, tuple[int, int]] = {}
+        for path in self._object_paths():
+            rel_path = path.relative_to(self.vault_path).as_posix()
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            disk_stats[rel_path] = (st.st_mtime_ns, st.st_size)
+
+        indexed = self.index.get_all_document_stats()
+        existing_ids = {doc_id for doc_id, _, _ in indexed.values()}
+        removed_ids: set[str] = set()
+        added = 0
+        updated = 0
+        unchanged = 0
+        skipped_paths: list[str] = []
+
+        for indexed_path, (doc_id, _, _) in indexed.items():
+            if indexed_path not in disk_stats:
+                self.index.remove_object(doc_id)
+                removed_ids.add(doc_id)
+
+        unchanged_paths: set[str] = set()
+        active_ids: set[str] = set()
+        for rel_path, (mtime_ns, size) in disk_stats.items():
+            indexed_entry = indexed.get(rel_path)
+            if (
+                indexed_entry is not None
+                and indexed_entry[1] == mtime_ns
+                and indexed_entry[2] == size
+            ):
+                unchanged_paths.add(rel_path)
+                active_ids.add(indexed_entry[0])
+                unchanged += 1
+
+        for rel_path, (mtime_ns, size) in disk_stats.items():
+            if rel_path in unchanged_paths:
+                continue
+            indexed_entry = indexed.get(rel_path)
+            parsed = self._safe_parse_object_path(self.vault_path / rel_path)
+            if parsed is None:
+                skipped_paths.append(rel_path)
+                if indexed_entry is not None and self.index.get_path(indexed_entry[0]) == rel_path:
+                    self.index.remove_object(indexed_entry[0])
+                    removed_ids.add(indexed_entry[0])
+                continue
+            record, _ = parsed
+            if record.id in active_ids:
+                skipped_paths.append(rel_path)
+                continue
+            if (
+                isinstance(record, PaperCard)
+                and record.citekey
+                and self.index.find_duplicate_paper_cards(
+                    citekey=record.citekey,
+                    exclude_id=record.id,
+                )
+            ):
+                skipped_paths.append(rel_path)
+                continue
+            if (
+                indexed_entry is not None
+                and indexed_entry[0] != record.id
+                and self.index.get_path(indexed_entry[0]) == rel_path
+            ):
+                self.index.remove_object(indexed_entry[0])
+                removed_ids.add(indexed_entry[0])
+            active_ids.add(record.id)
+            if record.id in removed_ids:
+                removed_ids.discard(record.id)
+                updated += 1
+            elif record.id in existing_ids:
+                updated += 1
+            else:
+                added += 1
+                existing_ids.add(record.id)
+            self.index.reindex_object(record, rel_path, mtime_ns=mtime_ns, size=size)
+
+        return {
+            "added": added,
+            "updated": updated,
+            "removed": len(removed_ids),
+            "unchanged": unchanged,
+            "skipped_paths": skipped_paths,
+            "skipped_count": len(skipped_paths),
+        }
+
     def log_write(
         self,
         tool_name: str,
@@ -427,11 +748,10 @@ class VaultService:
         return [path for path in self._object_paths() if self._expected_object_type(path) == "note"]
 
     def _paper_card_paths(self) -> list[Path]:
-        return [
-            path
-            for path in self._object_paths()
-            if self._expected_object_type(path) == "paper-card"
-        ]
+        base = self.vault_path / PAPER_CARD_ROOT
+        if not base.exists():
+            return []
+        return sorted(path for path in base.rglob("*.md") if path.is_file())
 
     def _object_paths(self) -> list[Path]:
         paths: list[Path] = []
@@ -454,6 +774,7 @@ class VaultService:
 
     def _read_from_relative_path(self, relative_path: str) -> tuple[ObjectRecord, str] | None:
         target = self.vault_path / relative_path
+        self._ensure_within_vault(target, relative_path)
         try:
             record = self._parse_object_path(target)
         except OSError:
@@ -461,6 +782,21 @@ class VaultService:
         except ValueError:
             return None
         return record, relative_path
+
+    def _ensure_within_vault(self, target: Path, relative_path: str) -> None:
+        vault_root = self.vault_path.resolve()
+        resolved = target.resolve()
+        if not resolved.is_relative_to(vault_root):
+            raise InvalidInputError(f"Path '{relative_path}' resolves outside the vault.")
+
+    def _stat_relative_path(self, relative_path: str) -> tuple[int, int]:
+        target = self.vault_path / relative_path
+        self._ensure_within_vault(target, relative_path)
+        try:
+            st = target.stat()
+        except OSError:
+            return (0, 0)
+        return (st.st_mtime_ns, st.st_size)
 
     def _paper_card_records(self) -> list[tuple[PaperCard, str]]:
         results: list[tuple[PaperCard, str]] = []
@@ -470,21 +806,44 @@ class VaultService:
                 results.append(parsed)
         return results
 
-    def _duplicate_paper_card_id(self, title: str, url: str, citekey: str) -> str | None:
+    def _duplicate_paper_card_id(
+        self,
+        title: str,
+        url: str,
+        citekey: str,
+        *,
+        exclude_id: str | None = None,
+    ) -> str | None:
         normalized_title = slugify(title) if title else ""
         if self.index is not None:
-            duplicate = self.index.find_duplicate_paper_card(
+            candidates = self.index.find_duplicate_paper_cards(
                 normalized_title=normalized_title,
                 url=url,
                 citekey=citekey,
+                exclude_id=exclude_id,
             )
-            if duplicate is not None:
-                indexed_path = self.index.get_path(duplicate)
-                if indexed_path is not None:
-                    resolved = self.reconcile_index_entry(duplicate, indexed_path)
-                    if resolved is not None:
-                        return duplicate
+            for candidate_id in candidates:
+                indexed_path = self.index.get_path(candidate_id)
+                if indexed_path is None:
+                    continue
+                resolved = self.reconcile_index_entry(candidate_id, indexed_path)
+                if resolved is None:
+                    continue
+                live_record, live_path = resolved
+                if not isinstance(live_record, PaperCard):
+                    continue
+                matches = (
+                    (bool(normalized_title) and slugify(live_record.title) == normalized_title)
+                    or (bool(url) and live_record.url == url)
+                    or (bool(citekey) and live_record.citekey == citekey)
+                )
+                if matches:
+                    return candidate_id
+                self._try_reindex_if_available(live_record, live_path)
+            return None
         for paper_card, _ in self._paper_card_records():
+            if exclude_id is not None and paper_card.id == exclude_id:
+                continue
             if normalized_title and slugify(paper_card.title) == normalized_title:
                 return paper_card.id
             if url and paper_card.url and paper_card.url == url:
@@ -513,13 +872,38 @@ class VaultService:
             return None
         return record, path.relative_to(self.vault_path).as_posix()
 
-    def _reindex_if_available(self, record: ObjectRecord, relative_path: str) -> None:
+    def _reindex_if_available(
+        self,
+        record: ObjectRecord,
+        relative_path: str,
+        *,
+        mtime_ns: int | None = None,
+        size: int | None = None,
+    ) -> None:
         if self.index is None:
             return
-        self.index.reindex_object(record, relative_path)
+        if mtime_ns is None or size is None:
+            mtime_ns, size = self._stat_relative_path(relative_path)
+        self.index.reindex_object(record, relative_path, mtime_ns=mtime_ns, size=size)
+
+    def _try_reindex_if_available(
+        self,
+        record: ObjectRecord,
+        relative_path: str,
+        *,
+        mtime_ns: int | None = None,
+        size: int | None = None,
+    ) -> bool:
+        if self.index is None:
+            return True
+        try:
+            self._reindex_if_available(record, relative_path, mtime_ns=mtime_ns, size=size)
+        except sqlite3.IntegrityError:
+            return False
+        return True
 
     def _normalize_destination(self, destination: str | None) -> str:
-        candidate = (destination or "inbox").strip().lower()
+        candidate = (destination or self.default_note_destination).strip().lower()
         if candidate not in DESTINATIONS:
             raise InvalidInputError(f"Unsupported note destination '{candidate}'.")
         return candidate
@@ -553,10 +937,18 @@ class VaultService:
         )
         return first_line[:80]
 
-    def _paper_card_title(self, notes: str | None, url: str | None) -> str:
-        if notes:
-            return self._title_from_content(notes)
-        if url:
+    def _paper_card_title(self, sections: PaperCardSections, url: str | None) -> str:
+        for text in (
+            sections.notes,
+            sections.summary,
+            sections.main_claims,
+            sections.why_relevant,
+            sections.limitations,
+            sections.related_links,
+        ):
+            if text and text.strip():
+                return self._title_from_content(text)
+        if url and url.strip():
             return url.strip()
         return "Untitled paper card"
 
@@ -601,6 +993,8 @@ class VaultService:
     def _normalize_relative_path(self, relative_path: str) -> str:
         if not isinstance(relative_path, str) or not relative_path.strip():
             raise InvalidInputError("relative_path must be a non-empty string.")
+        if "\\" in relative_path:
+            raise InvalidInputError("relative_path must use forward slashes '/'.")
         candidate = PurePosixPath(relative_path.strip())
         if candidate.is_absolute():
             raise InvalidInputError("relative_path must be vault-relative, not absolute.")
@@ -619,11 +1013,17 @@ class VaultService:
     def _classify_relative_path(self, relative_path: str) -> str | None:
         candidate = PurePosixPath(relative_path)
         root = candidate.parts[0]
-        if root in NON_OBJECT_ROOTS:
+        if root.casefold() in NON_OBJECT_ROOTS:
             return None
         if root not in NOTE_OBJECT_ROOTS:
             return None
-        if candidate.is_relative_to(PAPER_CARD_ROOT):
+        if (
+            len(candidate.parts) >= 2
+            and candidate.parts[0].casefold() == "library"
+            and candidate.parts[1].casefold() == "papers"
+        ):
+            if candidate.parts[1] != "papers":
+                return None
             return "paper-card"
         return "note"
 
@@ -635,6 +1035,8 @@ class VaultService:
         return self._classify_relative_path(relative_path)
 
     def _parse_object_path(self, path: Path) -> ObjectRecord:
+        if not path.resolve().is_relative_to(self.vault_path.resolve()):
+            raise ValueError(f"Path '{path}' resolves outside the vault.")
         expected_type = self._expected_object_type(path)
         if expected_type is None:
             raise ValueError(f"Path '{path}' is outside the indexable vault roots.")
@@ -643,6 +1045,8 @@ class VaultService:
             record = parse_paper_card(payload)
         else:
             record = parse_object(payload)
+        if not record.id.strip():
+            raise ValueError(f"Path '{path}' is missing required object id.")
         if record.type != expected_type:
             raise ValueError(
                 f"Path '{path}' is reserved for {expected_type} objects but contains "
@@ -650,15 +1054,27 @@ class VaultService:
             )
         return record
 
+    def _protected_dirs(self) -> set[Path]:
+        return {
+            self.vault_path,
+            self.vault_path / "notes",
+            self.vault_path / "library",
+            self.vault_path / "archive",
+            *(self.vault_path / rel for rel in VAULT_DIRS),
+        }
+
     def _prune_stop_dir(self, relative_path: str) -> Path:
         candidate = PurePosixPath(relative_path)
         if candidate.is_relative_to(PAPER_CARD_ROOT):
             return self.vault_path / PAPER_CARD_ROOT
         return self.vault_path / candidate.parts[0]
 
-    def _prune_empty_parent_dirs(self, directory: Path, *, stop_dir: Path) -> None:
+    def _prune_empty_parent_dirs(self, directory: Path, *, stop_dir: Path | None = None) -> None:
+        protected = self._protected_dirs()
+        if stop_dir is not None:
+            protected.add(stop_dir)
         current = directory
-        while current != stop_dir and current != self.vault_path:
+        while current not in protected and current != self.vault_path:
             try:
                 current.rmdir()
             except OSError:
@@ -667,30 +1083,28 @@ class VaultService:
 
     def _write_object(self, relative_path: str, payload: str) -> None:
         target = self.vault_path / relative_path
+        self._ensure_within_vault(target, relative_path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path: Path | None = None
         try:
             with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
-                tmp.write(payload)
                 tmp_path = Path(tmp.name)
+                tmp.write(payload)
             tmp_path.replace(target)
         except OSError as exc:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
             raise WriteFailedError(f"Could not write object to '{relative_path}'.") from exc
 
     def _write_new_object(self, relative_path: str, payload: str) -> None:
         target = self.vault_path / relative_path
+        self._ensure_within_vault(target, relative_path)
         if target.exists():
             raise DuplicateObjectError(f"An object already exists at '{relative_path}'.")
         self._write_object(relative_path, payload)
 
     def _timestamp(self, value: datetime) -> str:
         return value.isoformat().replace("+00:00", "Z")
-
-    def _merge_field(self, current_value: object, new_value: object, mode: str) -> object:
-        if mode == "refresh":
-            return new_value
-        if self._is_empty(current_value):
-            return new_value
-        return current_value
 
     def _normalize_note_metadata_value(self, field_name: str, value: object) -> object:
         if field_name == "title":
@@ -703,7 +1117,39 @@ class VaultService:
             return normalize_tag_list(value)
         raise InvalidInputError(f"Unsupported note metadata field '{field_name}'.")
 
+    def _apply_tag_deltas(
+        self,
+        current_tags: list[str],
+        *,
+        add_tags: list[str] | None,
+        remove_tags: list[str] | None,
+    ) -> list[str]:
+        if add_tags is not None and (
+            not isinstance(add_tags, list) or any(not isinstance(item, str) for item in add_tags)
+        ):
+            raise InvalidInputError("add_tags must be a list of strings.")
+        if remove_tags is not None and (
+            not isinstance(remove_tags, list)
+            or any(not isinstance(item, str) for item in remove_tags)
+        ):
+            raise InvalidInputError("remove_tags must be a list of strings.")
+        normalized_add = normalize_tag_list(add_tags or [])
+        normalized_remove = normalize_tag_list(remove_tags or [])
+        remove_keys = {tag.casefold() for tag in normalized_remove}
+        next_tags = [tag for tag in current_tags if tag.casefold() not in remove_keys]
+        existing_keys = {tag.casefold() for tag in next_tags}
+        for tag in normalized_add:
+            key = tag.casefold()
+            if key not in existing_keys:
+                next_tags.append(tag)
+                existing_keys.add(key)
+        return next_tags
+
     def _normalize_paper_card_metadata_value(self, field_name: str, value: object) -> object:
+        if field_name == "title":
+            if not isinstance(value, str) or not value.strip():
+                raise InvalidInputError("title must be a non-empty string.")
+            return value.strip()
         if field_name == "tags":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 raise InvalidInputError("tags must be a list of strings.")
@@ -711,15 +1157,21 @@ class VaultService:
         if field_name == "authors":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 raise InvalidInputError("authors must be a list of strings.")
-            return value
+            cleaned_authors: list[str] = []
+            for item in value:
+                stripped = item.strip()
+                if not stripped:
+                    raise InvalidInputError("authors entries must be non-empty strings.")
+                cleaned_authors.append(stripped)
+            return cleaned_authors
         if field_name == "year":
-            if value is None or isinstance(value, int):
+            if value is None or (isinstance(value, int) and not isinstance(value, bool)):
                 return value
             raise InvalidInputError("year must be an integer or null.")
         if field_name == "status":
             if not isinstance(value, str):
                 raise InvalidInputError("status must be a string.")
-            return value
+            return value.strip()
         if field_name == "citekey":
             return self._normalize_citekey(value)
         if not isinstance(value, str):

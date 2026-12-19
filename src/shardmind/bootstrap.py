@@ -27,7 +27,15 @@ def build_runtime() -> Runtime:
     settings = Settings.load()
     schema_store = SchemaStore(settings.shared_path)
     index = IndexService(settings.sqlite_path)
-    vault = VaultService(settings.vault_path, schema_store, index=index)
+    vault = VaultService(
+        settings.vault_path,
+        schema_store,
+        index=index,
+        default_note_destination=settings.default_note_destination,
+    )
+    if index.needs_rebuild:
+        records, _ = vault.list_indexable_objects_with_stats()
+        index.rebuild(records)
     tools = KnowledgeTools(vault=vault, index=index)
     return Runtime(
         settings=settings,
