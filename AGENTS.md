@@ -45,6 +45,8 @@ intentionally deferred.
 - `shardmind_get_object` accepts either `id` or `relative_path` (mutually exclusive).
 - `shardmind_get_links` traverses resolved outgoing wikilinks, incoming backlinks/citations, and
   unresolved outgoing wikilinks by object `id`.
+- `shardmind_get_context` assembles a token-budgeted Markdown context payload from `query` and/or
+  explicit `seed_ids`, ranked via query-time Personalized PageRank over the wikilink graph.
 - `destination` remains supported for note creation as a backward-compatible shortcut, but it is
   mutually exclusive with `relative_path`.
 

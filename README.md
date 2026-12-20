@@ -129,6 +129,7 @@ After saving the config:
 - `shardmind_edit_note`
 - `shardmind_create_paper_card`
 - `shardmind_edit_paper_card`
+- `shardmind_get_context`
 - `shardmind_get_links`
 - `shardmind_get_object`
 - `shardmind_move_object`
@@ -175,3 +176,6 @@ Once your MCP client is connected to `ShardMind`, prompts like these work well:
   title with link target.
 - `shardmind_get_links` traverses resolved outgoing wikilinks, incoming backlinks/citations, and
   unresolved outgoing wikilink targets from the derived SQLite link graph.
+- `shardmind_get_context` assembles a token-budgeted Markdown context payload from lexical search
+  hits and/or explicit seed IDs, expanded over the wikilink graph and ranked with query-time
+  Personalized PageRank.

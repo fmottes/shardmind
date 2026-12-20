@@ -667,6 +667,7 @@ class MCPToolsTest(unittest.TestCase):
             "shardmind_delete_object",
             "shardmind_edit_note",
             "shardmind_edit_paper_card",
+            "shardmind_get_context",
             "shardmind_get_links",
             "shardmind_get_object",
             "shardmind_list_objects",
@@ -677,9 +678,10 @@ class MCPToolsTest(unittest.TestCase):
             "shardmind_sync_index",
         }
         self.assertEqual(set(tools.keys()), expected_names)
-        self.assertEqual(len(tools), 14)
+        self.assertEqual(len(tools), 15)
 
         read_only_tools = {
+            "shardmind_get_context",
             "shardmind_get_links",
             "shardmind_get_object",
             "shardmind_list_objects",
@@ -1232,6 +1234,9 @@ class MCPToolsTest(unittest.TestCase):
         server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
         tools = server._tool_manager._tools  # noqa: SLF001
         cases = [
+            ("shardmind_get_context", {"query": "x", "max_objects": True}),
+            ("shardmind_get_context", {"query": "x", "max_tokens": True}),
+            ("shardmind_get_context", {"query": "x", "max_hops": True}),
             ("shardmind_get_links", {"id": "note-1", "limit": True}),
             ("shardmind_list_objects", {"limit": True}),
             ("shardmind_search", {"query": "x", "top_k": True}),
@@ -1724,12 +1729,270 @@ class MCPToolsTest(unittest.TestCase):
             [nfc_source["result"]["id"]],
         )
 
+    def test_get_context_query_ppr_ranks_convergence_above_hub_leaf(self) -> None:
+        # Shared paper cited by both search seeds should outrank a leaf behind a large MOC hub.
+        shared_paper = self.runtime.tools.create_paper_card(
+            title="Shared Core Paper",
+            sections={"summary": "Foundational retrieval framework."},
+            relative_path="library/papers/shared-core.md",
+        )
+        bridge_paper = self.runtime.tools.create_paper_card(
+            title="Two Hop Bridge",
+            sections={"summary": "Bridges both seed concepts."},
+            relative_path="library/papers/bridge-paper.md",
+        )
+        mid_a = self.runtime.tools.create_note(
+            title="Mid A",
+            content="Supports [[bridge-paper]].",
+            relative_path="notes/inbox/mid-a.md",
+        )
+        mid_b = self.runtime.tools.create_note(
+            title="Mid B",
+            content="Also supports [[bridge-paper]].",
+            relative_path="notes/inbox/mid-b.md",
+        )
+        moc_leaves = [
+            self.runtime.tools.create_note(
+                title=f"Hub Leaf {idx}",
+                content="Unrelated leaf.",
+                relative_path=f"notes/inbox/hub-leaf-{idx}.md",
+            )
+            for idx in range(12)
+        ]
+        moc = self.runtime.tools.create_note(
+            title="Giant MOC",
+            content=" ".join(f"[[hub-leaf-{idx}]]" for idx in range(12)),
+            relative_path="notes/inbox/giant-moc.md",
+        )
+        seed_a = self.runtime.tools.create_note(
+            title="Seed Note A",
+            content="pprtoken note referencing [[shared-core]], [[mid-a]], and [[giant-moc]].",
+            relative_path="notes/inbox/seed-a.md",
+        )
+        seed_b = self.runtime.tools.create_note(
+            title="Seed Note B",
+            content="pprtoken note referencing [[shared-core]] and [[mid-b]].",
+            relative_path="notes/inbox/seed-b.md",
+        )
+        for resp in (shared_paper, bridge_paper, mid_a, mid_b, moc, seed_a, seed_b, *moc_leaves):
+            self.assertTrue(resp["ok"])
+
+        ctx = self.runtime.tools.invoke(
+            "shardmind.get_context",
+            {"query": "pprtoken", "max_objects": 7, "max_hops": 2},
+        )
+        self.assertTrue(ctx["ok"])
+        result = ctx["result"]
+        included = result["objects_included"]
+        ids = [item["id"] for item in included]
+        self.assertEqual(set(ids[0:2]), {seed_a["result"]["id"], seed_b["result"]["id"]})
+        self.assertEqual(ids[2], shared_paper["result"]["id"])
+        self.assertIn(bridge_paper["result"]["id"], ids)
+        self.assertNotIn(moc_leaves[0]["result"]["id"], ids)
+        self.assertLessEqual(result["tokens_estimated"], result["max_tokens"])
+        self.assertIn("## [Paper Card] Shared Core Paper", result["assembled"])
+        self.assertGreater(result["objects_truncated"], 0)
+
+    def test_get_context_seed_ids_unconditional_with_type_tag_path_and_no_expand(self) -> None:
+        paper_in = self.runtime.tools.create_paper_card(
+            title="Tagged Paper",
+            tags=["ml"],
+            sections={"summary": "Core ML paper."},
+            relative_path="library/papers/tagged-paper.md",
+        )
+        paper_out = self.runtime.tools.create_paper_card(
+            title="Untagged Paper",
+            sections={"summary": "Other paper."},
+            relative_path="library/papers/untagged-paper.md",
+        )
+        note_neighbor = self.runtime.tools.create_note(
+            title="Neighbor Note",
+            content="Linked note",
+            tags=["ml"],
+            relative_path="archive/neighbor-note.md",
+        )
+        synthesis_note = self.runtime.tools.create_note(
+            title="Synthesis Note",
+            content="Connects [[tagged-paper]], [[untagged-paper]], and [[neighbor-note]].",
+            relative_path="notes/inbox/synthesis-note.md",
+        )
+        for resp in (paper_in, paper_out, note_neighbor, synthesis_note):
+            self.assertTrue(resp["ok"])
+
+        # Explicit seed_id is unconditional even though object_types/tags/path_scope exclude it.
+        filtered = self.runtime.tools.get_context(
+            seed_ids=[synthesis_note["result"]["id"]],
+            object_types=["paper-card"],
+            tags=["ML"],
+            path_scope="library/papers",
+        )
+        self.assertTrue(filtered["ok"])
+        included = filtered["result"]["objects_included"]
+        self.assertEqual(
+            [item["id"] for item in included],
+            [synthesis_note["result"]["id"], paper_in["result"]["id"]],
+        )
+        self.assertEqual(included[0]["source"], "seed")
+        self.assertEqual(included[0]["hops"], 0)
+        self.assertEqual(included[1]["source"], "link")
+        self.assertEqual(included[1]["hops"], 1)
+
+        # expand_links=False returns seeds only.
+        no_expand = self.runtime.tools.get_context(
+            seed_ids=[synthesis_note["result"]["id"]],
+            expand_links=False,
+        )
+        self.assertTrue(no_expand["ok"])
+        self.assertEqual(
+            [item["id"] for item in no_expand["result"]["objects_included"]],
+            [synthesis_note["result"]["id"]],
+        )
+
+    def test_get_context_truncates_oversized_first_object_and_enforces_budget(self) -> None:
+        huge = self.runtime.tools.create_note(
+            title="Huge Note",
+            content="paragraph " * 400,
+            relative_path="notes/inbox/huge-note.md",
+        )
+        second = self.runtime.tools.create_note(
+            title="Second Note",
+            content="Small neighbor",
+            relative_path="notes/inbox/second-note.md",
+        )
+        self.assertTrue(huge["ok"])
+        self.assertTrue(second["ok"])
+
+        ctx = self.runtime.tools.get_context(
+            seed_ids=[huge["result"]["id"], second["result"]["id"]],
+            max_tokens=200,
+            expand_links=False,
+        )
+        self.assertTrue(ctx["ok"])
+        res = ctx["result"]
+        self.assertEqual(len(res["objects_included"]), 1)
+        self.assertEqual(res["objects_included"][0]["id"], huge["result"]["id"])
+        self.assertEqual(res["objects_truncated"], 1)
+        self.assertLessEqual(res["tokens_estimated"], 200)
+        self.assertTrue(res["assembled"].endswith("...[truncated]"))
+
+    def test_get_context_validation_empty_search_and_fastmcp_checks(self) -> None:
+        neither = self.runtime.tools.get_context()
+        self.assertFalse(neither["ok"])
+        self.assertEqual(neither["error"]["code"], "INVALID_INPUT")
+
+        blank_query = self.runtime.tools.get_context(query="   ")
+        self.assertFalse(blank_query["ok"])
+        self.assertEqual(blank_query["error"]["code"], "INVALID_INPUT")
+
+        blank_seed = self.runtime.tools.get_context(seed_ids=["   "])
+        self.assertFalse(blank_seed["ok"])
+        self.assertEqual(blank_seed["error"]["code"], "INVALID_INPUT")
+
+        missing_seed = self.runtime.tools.get_context(seed_ids=["note-does-not-exist"])
+        self.assertFalse(missing_seed["ok"])
+        self.assertEqual(missing_seed["error"]["code"], "OBJECT_NOT_FOUND")
+
+        no_hits = self.runtime.tools.get_context(query="zzznomatchtokenzzz")
+        self.assertTrue(no_hits["ok"])
+        self.assertEqual(no_hits["result"]["assembled"], "")
+        self.assertEqual(no_hits["result"]["objects_included"], [])
+        self.assertEqual(no_hits["result"]["tokens_estimated"], 0)
+        self.assertEqual(no_hits["result"]["objects_truncated"], 0)
+
+        server = register_tools(FastMCP("ShardMind"), self.runtime.tools)
+        ctx_tool = server._tool_manager._tools["shardmind_get_context"]  # noqa: SLF001
+        for payload in (
+            {"query": "x", "max_objects": 0},
+            {"query": "x", "max_objects": 51},
+            {"query": "x", "max_tokens": 199},
+            {"query": "x", "max_tokens": 100001},
+            {"query": "x", "max_hops": 0},
+            {"query": "x", "max_hops": 4},
+            {"query": "x", "extra": 1},
+        ):
+            with self.subTest(payload=payload):
+                with self.assertRaises(ToolError):
+                    anyio.run(ctx_tool.run, payload)
+
+    def test_get_context_reconciles_external_deletes_edits_and_dup_citekey(self) -> None:
+        seed = self.runtime.tools.create_note(
+            title="Context Seed",
+            content="References [[ghost-1]] [[ghost-2]] [[edited-nbr]] [[dup-nbr]].",
+            relative_path="notes/inbox/ctx-seed.md",
+        )
+        ghost_1 = self.runtime.tools.create_note(
+            title="Ghost 1",
+            content="gone soon",
+            relative_path="notes/inbox/ghost-1.md",
+        )
+        ghost_2 = self.runtime.tools.create_note(
+            title="Ghost 2",
+            content="also gone",
+            relative_path="notes/inbox/ghost-2.md",
+        )
+        edited = self.runtime.tools.create_note(
+            title="Edited Neighbor",
+            content="old body",
+            tags=["keep"],
+            relative_path="notes/inbox/edited-nbr.md",
+        )
+        pc1 = self.runtime.tools.create_paper_card(
+            title="Dup One",
+            citekey="ctx2025dup",
+            relative_path="library/papers/dup-one-ctx.md",
+        )
+        pc2 = self.runtime.tools.create_paper_card(
+            title="Dup Neighbor",
+            citekey="other2026ctx",
+            sections={"summary": "Paper neighbor"},
+            relative_path="library/papers/dup-nbr.md",
+        )
+        for resp in (seed, ghost_1, ghost_2, edited, pc1, pc2):
+            self.assertTrue(resp["ok"])
+
+        (self.runtime.settings.vault_path / ghost_1["result"]["path"]).unlink()
+        (self.runtime.settings.vault_path / ghost_2["result"]["path"]).unlink()
+
+        edited_path = self.runtime.settings.vault_path / edited["result"]["path"]
+        edited_path.write_text(
+            edited_path.read_text(encoding="utf-8").replace("old body", "fresh disk body"),
+            encoding="utf-8",
+        )
+        st_ed = edited_path.stat()
+        os.utime(edited_path, ns=(st_ed.st_atime_ns, st_ed.st_mtime_ns + 1_000_000_000))
+
+        pc2_path = self.runtime.settings.vault_path / pc2["result"]["path"]
+        pc2_path.write_text(
+            pc2_path.read_text(encoding="utf-8").replace("other2026ctx", "ctx2025dup"),
+            encoding="utf-8",
+        )
+        st_pc = pc2_path.stat()
+        os.utime(pc2_path, ns=(st_pc.st_atime_ns, st_pc.st_mtime_ns + 1_000_000_000))
+
+        with patch.object(
+            self.runtime.vault,
+            "build_vault_id_map",
+            wraps=self.runtime.vault.build_vault_id_map,
+        ) as spy:
+            ctx = self.runtime.tools.get_context(seed_ids=[seed["result"]["id"]])
+
+        self.assertTrue(ctx["ok"])
+        included_ids = {item["id"] for item in ctx["result"]["objects_included"]}
+        self.assertEqual(
+            included_ids,
+            {seed["result"]["id"], edited["result"]["id"], pc2["result"]["id"]},
+        )
+        self.assertIn("fresh disk body", ctx["result"]["assembled"])
+        self.assertNotIn("old body", ctx["result"]["assembled"])
+        self.assertLessEqual(spy.call_count, 1)
+
     def test_create_server_sets_instructions_and_registers_tools(self) -> None:
         server = create_server(self.runtime.tools)
         self.assertEqual(server.instructions, SERVER_INSTRUCTIONS)
         self.assertIn("research memory", server.instructions or "")
         self.assertIn("shardmind_get_links", server.instructions or "")
-        self.assertEqual(len(server._tool_manager._tools), 14)  # noqa: SLF001
+        self.assertIn("shardmind_get_context", server.instructions or "")
+        self.assertEqual(len(server._tool_manager._tools), 15)  # noqa: SLF001
 
         for name, tool in server._tool_manager._tools.items():  # noqa: SLF001
             schema_text = f"{tool.description}\n{tool.parameters}"
@@ -1740,6 +2003,181 @@ class MCPToolsTest(unittest.TestCase):
             "relative_path"
         ]["description"]
         self.assertEqual(move_desc.lower().count("vault-relative markdown path"), 1)
+
+    def test_get_context_drops_removed_incoming_renamed_target_and_refreshes_tags(self) -> None:
+        seed = self.runtime.tools.create_note(
+            title="Seed Node",
+            content="Points to [[renamed-target]] and [[tagged-nbr]].",
+            relative_path="notes/inbox/rev-seed.md",
+        )
+        incoming = self.runtime.tools.create_note(
+            title="Incoming Linker",
+            content="Links to [[rev-seed]].",
+            relative_path="notes/inbox/rev-incoming.md",
+        )
+        renamed = self.runtime.tools.create_note(
+            title="Target To Rename",
+            content="Will be renamed on disk.",
+            relative_path="notes/inbox/renamed-target.md",
+        )
+        tagged = self.runtime.tools.create_note(
+            title="Tagged Neighbor",
+            content="Will gain a fresh tag externally.",
+            tags=["old-tag"],
+            relative_path="notes/inbox/tagged-nbr.md",
+        )
+        for resp in (seed, incoming, renamed, tagged):
+            self.assertTrue(resp["ok"])
+
+        # Externally remove [[rev-seed]] from incoming neighbor.
+        incoming_path = self.runtime.settings.vault_path / incoming["result"]["path"]
+        incoming_path.write_text(
+            incoming_path.read_text(encoding="utf-8").replace("[[rev-seed]]", "nothing"),
+            encoding="utf-8",
+        )
+        st_in = incoming_path.stat()
+        os.utime(incoming_path, ns=(st_in.st_atime_ns, st_in.st_mtime_ns + 1_000_000_000))
+
+        # Externally rename outgoing target to a different stem.
+        old_target = self.runtime.settings.vault_path / renamed["result"]["path"]
+        new_target = self.runtime.settings.vault_path / "notes/inbox/different-stem.md"
+        old_target.replace(new_target)
+
+        # Externally add fresh-tag to tagged neighbor.
+        tagged_path = self.runtime.settings.vault_path / tagged["result"]["path"]
+        tagged_path.write_text(
+            tagged_path.read_text(encoding="utf-8").replace("old-tag", "fresh-tag"),
+            encoding="utf-8",
+        )
+        st_tag = tagged_path.stat()
+        os.utime(tagged_path, ns=(st_tag.st_atime_ns, st_tag.st_mtime_ns + 1_000_000_000))
+
+        ctx = self.runtime.tools.get_context(seed_ids=[seed["result"]["id"]])
+        self.assertTrue(ctx["ok"])
+        ids = {item["id"] for item in ctx["result"]["objects_included"]}
+        self.assertEqual(ids, {seed["result"]["id"], tagged["result"]["id"]})
+
+        tag_ctx = self.runtime.tools.get_context(
+            seed_ids=[seed["result"]["id"]],
+            tags=["fresh-tag"],
+        )
+        self.assertTrue(tag_ctx["ok"])
+        self.assertEqual(
+            [item["id"] for item in tag_ctx["result"]["objects_included"]],
+            [seed["result"]["id"], tagged["result"]["id"]],
+        )
+
+    def test_get_context_drops_conflicting_paper_that_removed_link(self) -> None:
+        seed = self.runtime.tools.create_note(
+            title="Seed Conflict",
+            content="Anchor note",
+            relative_path="notes/inbox/seed-conflict.md",
+        )
+        pc1 = self.runtime.tools.create_paper_card(
+            title="Base Paper",
+            citekey="base2025conf",
+            relative_path="library/papers/base-conf.md",
+        )
+        pc2 = self.runtime.tools.create_paper_card(
+            title="Conflicting Citer",
+            citekey="other2026conf",
+            sections={"related_links": "Cites [[seed-conflict]]."},
+            relative_path="library/papers/citer-conf.md",
+        )
+        for resp in (seed, pc1, pc2):
+            self.assertTrue(resp["ok"])
+
+        disk_pc2 = self.runtime.settings.vault_path / pc2["result"]["path"]
+        disk_pc2.write_text(
+            disk_pc2.read_text(encoding="utf-8")
+            .replace("other2026conf", "base2025conf")
+            .replace("Cites [[seed-conflict]].", "No links."),
+            encoding="utf-8",
+        )
+        st = disk_pc2.stat()
+        os.utime(disk_pc2, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        ctx = self.runtime.tools.get_context(seed_ids=[seed["result"]["id"]])
+        self.assertTrue(ctx["ok"])
+        self.assertEqual(
+            [item["id"] for item in ctx["result"]["objects_included"]],
+            [seed["result"]["id"]],
+        )
+
+    def test_get_context_skips_oversized_second_candidate_to_pack_smaller_match(self) -> None:
+        concise_paper = self.runtime.tools.create_paper_card(
+            title="Concise Paper",
+            sections={"summary": "Short summary."},
+            relative_path="library/papers/concise-paper.md",
+        )
+        giant_note = self.runtime.tools.create_note(
+            title="Giant Note",
+            content="verbose " * 300,
+            relative_path="notes/inbox/giant-note.md",
+        )
+        small_seed = self.runtime.tools.create_note(
+            title="Small Seed",
+            content="Links [[giant-note]] and [[concise-paper]].",
+            relative_path="notes/inbox/small-seed.md",
+        )
+        for resp in (concise_paper, giant_note, small_seed):
+            self.assertTrue(resp["ok"])
+
+        ctx = self.runtime.tools.get_context(
+            seed_ids=[small_seed["result"]["id"]],
+            max_tokens=300,
+        )
+        self.assertTrue(ctx["ok"])
+        res = ctx["result"]
+        ids = [item["id"] for item in res["objects_included"]]
+        self.assertIn(small_seed["result"]["id"], ids)
+        self.assertIn(concise_paper["result"]["id"], ids)
+        self.assertNotIn(giant_note["result"]["id"], ids)
+        self.assertEqual(res["objects_truncated"], 1)
+        self.assertLessEqual(res["tokens_estimated"], 300)
+
+    def test_get_context_filters_stale_links_on_conflicting_explicit_seed_and_caps_seed_ids(
+        self,
+    ) -> None:
+        too_many = self.runtime.tools.get_context(seed_ids=[f"note-{i}" for i in range(51)])
+        self.assertFalse(too_many["ok"])
+        self.assertEqual(too_many["error"]["code"], "INVALID_INPUT")
+
+        neighbor = self.runtime.tools.create_note(
+            title="Removed Neighbor",
+            content="Should not appear after conflicting seed drops link.",
+            relative_path="notes/inbox/removed-from-seed.md",
+        )
+        base = self.runtime.tools.create_paper_card(
+            title="Base Seed Dup",
+            citekey="seed2025dup",
+            relative_path="library/papers/base-seed-dup.md",
+        )
+        seed_card = self.runtime.tools.create_paper_card(
+            title="Conflicting Explicit Seed",
+            citekey="exp2026dup",
+            sections={"related_links": "Links [[removed-from-seed]]."},
+            relative_path="library/papers/conflicting-explicit-seed.md",
+        )
+        for resp in (neighbor, base, seed_card):
+            self.assertTrue(resp["ok"])
+
+        disk_seed = self.runtime.settings.vault_path / seed_card["result"]["path"]
+        disk_seed.write_text(
+            disk_seed.read_text(encoding="utf-8")
+            .replace("exp2026dup", "seed2025dup")
+            .replace("Links [[removed-from-seed]].", "No links anymore."),
+            encoding="utf-8",
+        )
+        st = disk_seed.stat()
+        os.utime(disk_seed, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+
+        ctx = self.runtime.tools.get_context(seed_ids=[seed_card["result"]["id"]])
+        self.assertTrue(ctx["ok"])
+        self.assertEqual(
+            [item["id"] for item in ctx["result"]["objects_included"]],
+            [seed_card["result"]["id"]],
+        )
 
     def test_append_to_note_rejects_unsupported_section_without_milestone_jargon(self) -> None:
         created = self.runtime.tools.create_note(title="Append Target", content="Body")

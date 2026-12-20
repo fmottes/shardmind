@@ -15,7 +15,8 @@ SERVER_INSTRUCTIONS = (
     "Markdown files and a derived SQLite index. It stores typed notes (note-...) and "
     "paper cards (paper-...). Search or inspect tags before creating duplicates, use "
     "Markdown [[wikilinks]] with returned file stems to connect notes and cite papers, "
-    "and traverse connections with shardmind_get_links."
+    "traverse connections with shardmind_get_links, and assemble token-budgeted "
+    "graph-ranked context with shardmind_get_context."
 )
 
 
