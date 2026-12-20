@@ -1269,3 +1269,191 @@ class IndexServiceTest(unittest.TestCase):
             [item["id"] for item in self.runtime.index.get_incoming_links(target_nfc.id)],
             [linker_nfd.id],
         )
+
+    def test_get_ego_graph_hops_direction_and_edges(self) -> None:
+        node_d, _ = self.runtime.vault.create_note(
+            title="D",
+            content="Leaf D",
+            relative_path="notes/inbox/node-d.md",
+        )
+        node_c, _ = self.runtime.vault.create_note(
+            title="C",
+            content="Links [[node-d]]",
+            relative_path="notes/inbox/node-c.md",
+        )
+        node_b, _ = self.runtime.vault.create_note(
+            title="B",
+            content="Links [[node-c]]",
+            relative_path="notes/inbox/node-b.md",
+        )
+        node_a, _ = self.runtime.vault.create_note(
+            title="A",
+            content="Links [[node-b]]",
+            relative_path="notes/inbox/node-a.md",
+        )
+
+        nodes_1, edges_1, hops_1 = self.runtime.index.get_ego_graph([node_a.id], max_hops=1)
+        self.assertEqual(set(nodes_1.keys()), {node_a.id, node_b.id})
+        self.assertEqual(hops_1, {node_a.id: 0, node_b.id: 1})
+        self.assertEqual(edges_1, [(node_a.id, node_b.id)])
+
+        nodes_2, edges_2, hops_2 = self.runtime.index.get_ego_graph([node_a.id], max_hops=2)
+        self.assertEqual(set(nodes_2.keys()), {node_a.id, node_b.id, node_c.id})
+        self.assertEqual(hops_2, {node_a.id: 0, node_b.id: 1, node_c.id: 2})
+        self.assertEqual(
+            set(edges_2),
+            {(node_a.id, node_b.id), (node_b.id, node_c.id)},
+        )
+        self.assertNotIn(node_d.id, nodes_2)
+
+    def test_get_ego_graph_bidirectional_discovery_preserves_directed_edges(self) -> None:
+        paper, _ = self.runtime.vault.create_paper_card(
+            title="Foundational Paper",
+            relative_path="library/papers/foundational-paper.md",
+        )
+        note_b, _ = self.runtime.vault.create_note(
+            title="Related Note B",
+            content="Concept detail",
+            relative_path="notes/inbox/note-b.md",
+        )
+        note_a, _ = self.runtime.vault.create_note(
+            title="Synthesis Note A",
+            content="Cites [[foundational-paper]] and links [[note-b]].",
+            relative_path="notes/inbox/note-a.md",
+        )
+
+        nodes, edges, hops = self.runtime.index.get_ego_graph([paper.id], max_hops=2)
+        self.assertEqual(set(nodes.keys()), {paper.id, note_a.id, note_b.id})
+        self.assertEqual(hops, {paper.id: 0, note_a.id: 1, note_b.id: 2})
+        self.assertEqual(set(edges), {(note_a.id, paper.id), (note_a.id, note_b.id)})
+
+    def test_get_ego_graph_stem_collision_nfc_nfd_and_max_nodes(self) -> None:
+        shallow, _ = self.runtime.vault.create_note(
+            title="Shallow",
+            content="shadow",
+            relative_path="notes/dup-ego.md",
+        )
+        deep, _ = self.runtime.vault.create_note(
+            title="Deep",
+            content="shadowed",
+            relative_path="archive/2026/dup-ego.md",
+        )
+        linker, _ = self.runtime.vault.create_note(
+            title="Linker",
+            content="Links [[dup-ego]]",
+            relative_path="notes/inbox/ego-linker.md",
+        )
+        cafe_nfd, _ = self.runtime.vault.create_note(
+            title="Cafe NFD",
+            content="espresso",
+            relative_path="notes/inbox/Cafe\u0301.md",
+        )
+        cafe_linker, _ = self.runtime.vault.create_note(
+            title="Cafe Linker",
+            content="See [[Caf\u00e9]]",
+            relative_path="notes/inbox/cafe-linker.md",
+        )
+
+        # Deep shadowed file must not pick up linker's edge intended for shallow.
+        deep_nodes, deep_edges, _ = self.runtime.index.get_ego_graph([deep.id], max_hops=1)
+        self.assertEqual(set(deep_nodes.keys()), {deep.id})
+        self.assertEqual(deep_edges, [])
+
+        shallow_nodes, shallow_edges, _ = self.runtime.index.get_ego_graph([shallow.id], max_hops=1)
+        self.assertEqual(set(shallow_nodes.keys()), {shallow.id, linker.id})
+        self.assertEqual(shallow_edges, [(linker.id, shallow.id)])
+
+        # NFC/NFD parity.
+        nfd_nodes, nfd_edges, _ = self.runtime.index.get_ego_graph([cafe_linker.id], max_hops=1)
+        self.assertEqual(set(nfd_nodes.keys()), {cafe_linker.id, cafe_nfd.id})
+        self.assertEqual(nfd_edges, [(cafe_linker.id, cafe_nfd.id)])
+
+        # max_nodes cap enforcement.
+        hub_targets = [
+            self.runtime.vault.create_note(
+                title=f"Cap {i}",
+                content="body",
+                relative_path=f"notes/inbox/cap-{i}.md",
+            )[0]
+            for i in range(5)
+        ]
+        hub_links = " ".join(f"[[cap-{i}]]" for i in range(5))
+        hub, _ = self.runtime.vault.create_note(
+            title="Cap Hub",
+            content=hub_links,
+            relative_path="notes/inbox/cap-hub.md",
+        )
+        capped_nodes, capped_edges, capped_hops = self.runtime.index.get_ego_graph(
+            [hub.id], max_hops=1, max_nodes=3
+        )
+        self.assertEqual(len(capped_nodes), 3)
+        self.assertIn(hub.id, capped_nodes)
+        self.assertEqual(capped_hops[hub.id], 0)
+        self.assertEqual(len(capped_edges), 2)
+        for u, v in capped_edges:
+            self.assertIn(u, capped_nodes)
+            self.assertIn(v, capped_nodes)
+        self.assertEqual(len(hub_targets), 5)
+
+    def test_get_ego_graph_queries_use_indexes_without_scan(self) -> None:
+        connection = self.runtime.index.connection
+        self.assertIsNotNone(connection)
+        out_plan = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT source_id, target_stem, target_stem_fold, target_path
+                FROM links
+                WHERE source_id IN (?, ?)
+                """,
+                ("doc-1", "doc-2"),
+            ).fetchall()
+        )
+        in_plan = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT l.source_id
+                FROM links l
+                JOIN documents d ON d.id = l.source_id
+                WHERE l.target_stem_fold IN (?, ?)
+                """,
+                ("alpha", "beta"),
+            ).fetchall()
+        )
+        self.assertIn("links_source_id_idx", out_plan)
+        self.assertNotIn("SCAN ", out_plan)
+        self.assertIn("links_target_stem_fold_idx", in_plan)
+        self.assertNotIn("SCAN ", in_plan)
+
+    def test_get_ego_graph_preserves_caller_seed_order_under_max_nodes(self) -> None:
+        s1, _ = self.runtime.vault.create_note(
+            title="Seed One",
+            content="first",
+            relative_path="notes/inbox/order-1.md",
+        )
+        s2, _ = self.runtime.vault.create_note(
+            title="Seed Two",
+            content="second",
+            relative_path="notes/inbox/order-2.md",
+        )
+        s3, _ = self.runtime.vault.create_note(
+            title="Seed Three",
+            content="third",
+            relative_path="notes/inbox/order-3.md",
+        )
+        # Put the lexicographically smallest ID last to prove caller order wins over SQLite order.
+        ordered_by_id = sorted([s1, s2, s3], key=lambda rec: rec.id)
+        caller_order = [ordered_by_id[2].id, ordered_by_id[1].id, ordered_by_id[0].id]
+
+        nodes, edges, hops = self.runtime.index.get_ego_graph(
+            caller_order,
+            max_hops=1,
+            max_nodes=2,
+        )
+        self.assertEqual(set(nodes.keys()), {caller_order[0], caller_order[1]})
+        self.assertNotIn(caller_order[2], nodes)
+        self.assertEqual(hops, {caller_order[0]: 0, caller_order[1]: 0})
+        self.assertEqual(edges, [])
