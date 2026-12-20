@@ -10,6 +10,14 @@ from shardmind.bootstrap import build_runtime
 from shardmind.mcp.registry import iter_tool_specs
 from shardmind.mcp.tools import KnowledgeTools
 
+SERVER_INSTRUCTIONS = (
+    "ShardMind is a local-first research memory and citation graph backed by canonical "
+    "Markdown files and a derived SQLite index. It stores typed notes (note-...) and "
+    "paper cards (paper-...). Search or inspect tags before creating duplicates, use "
+    "Markdown [[wikilinks]] with returned file stems to connect notes and cite papers, "
+    "and traverse connections with shardmind_get_links."
+)
+
 
 def _apply_strict_arg_model_config(server: FastMCP, tool_name: str) -> None:
     tool_manager = getattr(server, "_tool_manager", None)
@@ -50,8 +58,16 @@ def register_tools(server: FastMCP, tools: KnowledgeTools) -> FastMCP:
     return server
 
 
+def create_server(tools: KnowledgeTools) -> FastMCP:
+    """Create and configure the ShardMind FastMCP server."""
+    return register_tools(
+        FastMCP("ShardMind", instructions=SERVER_INSTRUCTIONS),
+        tools,
+    )
+
+
 def run_server(tools: KnowledgeTools) -> int:
-    server = register_tools(FastMCP("ShardMind"), tools)
+    server = create_server(tools)
     try:
         server.run()
         return 0

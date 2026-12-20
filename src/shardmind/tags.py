@@ -1,4 +1,4 @@
-"""Obsidian-compatible tag validation for ShardMind write paths."""
+"""Hierarchical tag normalization and validation (Obsidian-compatible syntax)."""
 
 from __future__ import annotations
 

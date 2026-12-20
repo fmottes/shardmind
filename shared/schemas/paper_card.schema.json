@@ -64,7 +64,7 @@
       "type": "array",
       "items": {
         "type": "string",
-        "description": "Obsidian tags: ASCII letters, digits, _, -, / for nesting; at least one non-digit; no spaces. ShardMind validates on write."
+        "description": "Hierarchical tags (Obsidian-compatible): ASCII letters, digits, _, -, / for nesting; at least one non-digit; no spaces. ShardMind validates on write."
       },
       "default": []
     },

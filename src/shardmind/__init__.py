@@ -1,4 +1,4 @@
-"""ShardMind bootstrap package."""
+"""ShardMind MCP-first local research memory system."""
 
 from importlib.metadata import PackageNotFoundError, version
 

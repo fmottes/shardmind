@@ -1,4 +1,4 @@
-"""Deterministic Obsidian wikilink extraction from Markdown body sections."""
+"""Deterministic Markdown wikilink extraction (Obsidian-compatible syntax)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ WIKILINK_RE = re.compile(r"(?<![!\\])\[\[([^\[\]\r\n]+?)\]\]")
 
 @dataclass(frozen=True, slots=True)
 class ExtractedLink:
-    """Normalized Obsidian wikilink target extracted from Markdown."""
+    """Normalized Markdown wikilink target extracted from body sections."""
 
     target_ref: str
     target_stem: str
@@ -114,7 +114,7 @@ def _normalize_wikilink(inner: str) -> ExtractedLink | None:
 
 
 def extract_wikilinks(text: str) -> list[ExtractedLink]:
-    """Extract deduplicated normalized Obsidian wikilinks from Markdown text."""
+    """Extract deduplicated normalized Markdown wikilinks from Markdown text."""
     if not text or "[[" not in text:
         return []
     stripped = _strip_code(text)

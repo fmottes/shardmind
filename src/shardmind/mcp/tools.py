@@ -23,19 +23,19 @@ from shardmind.models import (
 from shardmind.vault.service import VaultService
 
 WIKILINK_GUIDANCE = (
-    "When another vault file is relevant or mentioned, reference it inline with an Obsidian "
-    "wikilink using the file stem returned by retrieval, for example "
+    "When another vault file is relevant or mentioned, reference it inline with a Markdown "
+    "[[wikilink]] using the file stem returned by retrieval, for example "
     "[[memory-architecture-idea--1a2b3c4d]]. Do not use frontmatter title as the link target."
 )
 OBJECT_ID_GUIDANCE = (
     "Object id returned by create, list, search, or get tools. Use note-... for notes and "
     "paper-... for paper cards."
 )
-OBJECT_PATH_GUIDANCE = (
-    "Vault-relative Markdown path. Notes may live under notes/, archive/, or library/ except "
-    "library/papers/. Paper cards must stay under library/papers/. Paths under assets/ and "
-    "system/ are rejected."
+OBJECT_PATH_RULES = (
+    "Notes may live under notes/, archive/, or library/ except library/papers/. "
+    "Paper cards must stay under library/papers/. Paths under assets/ and system/ are rejected."
 )
+OBJECT_PATH_GUIDANCE = f"Vault-relative Markdown path. {OBJECT_PATH_RULES}"
 NOTE_CONTENT_GUIDANCE = (
     "Main note body for the # Content section. Use complete prose or bullets that should live "
     "in the note. "
@@ -54,7 +54,7 @@ PAPER_CARD_SECTION_PATCH_GUIDANCE = (
     "instead of dumping everything into notes."
 )
 PAPER_CARD_CREATE_SECTIONS_GUIDANCE = (
-    "Optional initial section object for create_paper_card using the same keys as "
+    "Optional initial section object for shardmind_create_paper_card using the same keys as "
     "shardmind_edit_paper_card: summary, main_claims, why_relevant, limitations, notes, "
     "related_links. Prefer putting synthesized content here during creation so the card is "
     "usable in one tool call. Use sections.notes for raw source capture only, such as abstract "
@@ -118,7 +118,7 @@ class PaperCardSectionsPatch(BaseModel):
     )
     related_links: str = Field(
         default="",
-        description="Obsidian wikilinks or related URLs.",
+        description="Markdown [[wikilinks]] or related URLs.",
     )
 
 
@@ -394,9 +394,7 @@ class KnowledgeTools:
         section: Annotated[
             str | None,
             Field(
-                description=(
-                    "Optional section selector. Milestone 2 supports only Content/content."
-                )
+                description="Optional section selector (currently supports only Content/content)."
             ),
         ] = None,
     ) -> dict[str, object]:
@@ -459,7 +457,7 @@ class KnowledgeTools:
             Field(description=EDIT_MODE_GUIDANCE),
         ] = None,
     ) -> dict[str, object]:
-        """Edit supported sections and metadata on an existing note."""
+        """Edit supported sections, metadata, and tags on an existing note."""
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")
@@ -533,7 +531,7 @@ class KnowledgeTools:
             Field(description=EDIT_MODE_GUIDANCE),
         ] = None,
     ) -> dict[str, object]:
-        """Populate or replace the canonical structured sections on an existing paper card."""
+        """Edit canonical sections, metadata, and tags on an existing paper card."""
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")
@@ -586,7 +584,7 @@ class KnowledgeTools:
             Field(description=OBJECT_PATH_GUIDANCE),
         ] = None,
     ) -> dict[str, object]:
-        """Fetch a single note or paper card by id or vault-relative path."""
+        """Fetch a single note or paper card by id or vault-relative path (provide exactly one)."""
 
         def run() -> dict[str, object]:
             if (id is None) == (relative_path is None):
@@ -688,8 +686,7 @@ class KnowledgeTools:
             str,
             Field(
                 description=(
-                    "New vault-relative Markdown path for the existing object. "
-                    f"{OBJECT_PATH_GUIDANCE}"
+                    f"New vault-relative Markdown path for the existing object. {OBJECT_PATH_RULES}"
                 )
             ),
         ],

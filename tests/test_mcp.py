@@ -11,7 +11,7 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 
 from shardmind.bootstrap import build_runtime
-from shardmind.mcp.main import register_tools
+from shardmind.mcp.main import SERVER_INSTRUCTIONS, create_server, register_tools
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -1723,3 +1723,32 @@ class MCPToolsTest(unittest.TestCase):
             [item["id"] for item in target_links["result"]["incoming"]],
             [nfc_source["result"]["id"]],
         )
+
+    def test_create_server_sets_instructions_and_registers_tools(self) -> None:
+        server = create_server(self.runtime.tools)
+        self.assertEqual(server.instructions, SERVER_INSTRUCTIONS)
+        self.assertIn("research memory", server.instructions or "")
+        self.assertIn("shardmind_get_links", server.instructions or "")
+        self.assertEqual(len(server._tool_manager._tools), 14)  # noqa: SLF001
+
+        for name, tool in server._tool_manager._tools.items():  # noqa: SLF001
+            schema_text = f"{tool.description}\n{tool.parameters}"
+            self.assertNotIn("Milestone 2", schema_text, f"Stale milestone wording in {name}")
+            self.assertNotIn("Obsidian", schema_text, f"Obsidian branding leaked in {name}")
+
+        move_desc = server._tool_manager._tools["shardmind_move_object"].parameters["properties"][  # noqa: SLF001
+            "relative_path"
+        ]["description"]
+        self.assertEqual(move_desc.lower().count("vault-relative markdown path"), 1)
+
+    def test_append_to_note_rejects_unsupported_section_without_milestone_jargon(self) -> None:
+        created = self.runtime.tools.create_note(title="Append Target", content="Body")
+        self.assertTrue(created["ok"])
+        response = self.runtime.tools.append_to_note(
+            id=created["result"]["id"],
+            content="More text",
+            section="Summary",
+        )
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["error"]["code"], "INVALID_INPUT")
+        self.assertNotIn("Milestone", response["error"]["message"])

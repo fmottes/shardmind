@@ -2,6 +2,7 @@
 name = "shardmind"
 version = "0.2.0"
 description = "MCP-first local research memory system."
+keywords = ["mcp", "research", "memory", "knowledge-graph", "markdown", "sqlite"]
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "Apache-2.0" }

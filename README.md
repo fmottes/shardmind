@@ -1,13 +1,29 @@
 # ShardMind
 
-ShardMind is an MCP-first local research memory system. It is compatible with [Obsidian](https://obsidian.md), but is standalone.
+ShardMind is an MCP-first local research memory and citation graph for AI clients. It stores
+notes and paper cards as canonical, schema-validated Markdown files on disk and pairs them with
+a rebuildable SQLite index for full-text search, metadata filtering, and wikilink graph traversal.
 
-Current state:
-- notes and paper cards are stored as canonical Markdown in an Obsidian-style vault
-- note and paper-card files can live in nested subfolders within their allowed roots
-- the MCP server supports deterministic create/read/list/search flows for both object types
-- paper-card editing is a structured patch operation driven by the MCP client
-- search is still lexical-only in the current milestone; real semantic ranking is deferred
+Core capabilities:
+- **Canonical local Markdown storage**: typed notes and structured paper cards with YAML
+  frontmatter, nested subfolders, and strict write validation
+- **Full-text search and filtering**: section-weighted SQLite FTS5/BM25 lexical search with tag,
+  path, object-type, reading-status, and publication-year filters (semantic ranking is deferred)
+- **Wikilink and citation graph**: deterministic extraction of Markdown `[[wikilinks]]` into a
+  traversable graph (`shardmind_get_links`) covering outgoing links, incoming backlinks/citations,
+  and unresolved targets
+- **Strict MCP control plane**: 14 typed, schema-validated tools for creating, editing,
+  reorganizing, syncing, and querying research objects from any MCP-capable client
+- **Drift-resilient indexing**: live reconciliation on reads plus incremental sync
+  (`shardmind_sync_index`) and full rebuild (`shardmind_reindex_all`)
+
+## Markdown & Editor Interoperability
+
+Because the vault is plain Markdown with YAML frontmatter, `[[wikilinks]]`, and hierarchical
+`tag/subtag` syntax, it can optionally be opened directly in [Obsidian](https://obsidian.md) or
+any Markdown editor. ShardMind is standalone—it does not depend on Obsidian—and treats the vault
+as a shared user workspace, tolerating manual edits and skipping non-ShardMind Markdown files
+without failing.
 
 ## Install
 
@@ -32,8 +48,9 @@ uv build
 
 ## Run
 
-By default, ShardMind uses `~/Documents/ShardMind` as its vault if `SHARDMIND_VAULT_PATH` is not
-set. On first startup, it creates the required folder structure inside that vault.
+By default, ShardMind uses `~/Documents/ShardMind` as its local Markdown vault if
+`SHARDMIND_VAULT_PATH` is not set. On first startup, it creates the required folder structure
+inside that vault.
 
 Useful commands:
 
@@ -52,13 +69,16 @@ export SHARDMIND_SQLITE_PATH="$HOME/Library/Application Support/shardmind/shardm
 uv run shardmind-mcp
 ```
 
-## Claude Desktop MCP Setup
+## MCP Client Setup
 
-Claude Desktop can launch ShardMind for you as a local MCP server over stdio. You do not need to
-start it manually in a separate terminal during normal use.
+Any MCP-capable client that supports local stdio servers (Claude Desktop, Cursor, Claude Code,
+Codex, etc.) can launch `shardmind-mcp` directly—you do not need to start it manually in a
+separate terminal during normal use.
 
-Note: MCPB-style support for the newer in-app path should be added later. For the moment, use the
-current config-edit route in Claude Desktop:
+### Example: Claude Desktop
+
+Note: MCPB-style packaging for the newer in-app installation flow can be added later. For now,
+configure the stdio server via Claude Desktop's config file:
 
 1. Open `Claude Desktop`.
 2. Go to `Settings > Developer`.
@@ -96,13 +116,14 @@ After saving the config:
 2. Reopen Claude Desktop.
 3. Start a new chat.
 4. Try prompts like:
-   - `Use ShardMind to create a note titled "test note" with content "hello from Claude".`
-   - `Use ShardMind to create a note with relative_path "archive/2026/test-note.md" and content "hello from Claude".`
-   - `Use ShardMind to create a paper card titled "test paper" with sections.notes set to "example abstract".`
+   - `Use ShardMind to create a note titled "test note" with content "hello from MCP".`
+   - `Use ShardMind to create a note with relative_path "archive/2026/test-note.md" and content "hello from MCP".`
+   - `Use ShardMind to create a paper card titled "test paper" with sections.summary set to "example takeaway".`
    - `Use ShardMind to create a paper card with relative_path "library/papers/ml/test-paper.md" and sections.notes set to "example abstract".`
    - `Use ShardMind to search for "hello".`
 
-Current exported MCP tools:
+## Exported MCP Tools
+
 - `shardmind_create_note`
 - `shardmind_append_to_note`
 - `shardmind_edit_note`
@@ -120,35 +141,37 @@ Current exported MCP tools:
 
 ## Suggested Prompts
 
-Once Claude Desktop is connected to the `ShardMind` MCP server, prompts like these should work
-well:
+Once your MCP client is connected to `ShardMind`, prompts like these work well:
 
+- `Summarize this conversation and save it as a note in ShardMind titled "memory architecture recap", linking any related paper cards.`
+- `Find [relevant paper] online and save a structured paper card for it in ShardMind.`
+- `Search ShardMind for my notes and paper cards about memory systems published since 2024.`
+- `Show all notes that cite [paper] and any unresolved wikilinks in my recent notes.`
+- `List my current ShardMind tags and reorganize unread paper cards under library/papers/.`
 
-- `Summarize this conversation and save it as a note in ShardMind titled "memory architecture recap".`
-- `Find [relevant paper] online and save a paper card for it in ShardMind.`
-- `Search ShardMind for my notes and paper cards about memory systems.`
-
-## Notes
+## Architecture & Vault Policy
 
 - `dev-docs/` is scratch/reference material and not part of the runtime product surface.
-- The vault is canonical; the SQLite index is derived and can be rebuilt.
+- The Markdown vault on disk is canonical; the SQLite index is derived and rebuildable.
 - `system/**` is non-indexable and reserved for ShardMind internals.
 - `assets/**` is attachment storage, not note or paper-card storage.
 - `library/papers/**` is reserved for paper cards and their subfolders.
 - Notes may be created under `notes/**`, `archive/**`, or `library/**` except `library/papers/**`.
 - `shardmind_create_note` and `shardmind_create_paper_card` accept optional `relative_path`
-  parameters for explicit nested placement; create/edit flows remain ID-based after creation.
-- `shardmind_move_object` moves an existing object by id to a new allowed `relative_path` without
-  changing its id.
-- `shardmind_delete_object` deletes an existing object by id and removes it from the derived index.
+  parameters for explicit nested placement; edit, move, and delete flows remain ID-based after
+  creation.
+- `shardmind_move_object` moves an existing object by ID to a new allowed `relative_path` without
+  changing its ID.
+- `shardmind_delete_object` deletes an existing object by ID and removes it from the derived index.
 - `shardmind_reindex_all` manually rebuilds the derived SQLite index from the vault and reports any
-  skipped malformed or duplicate-citekey paths, using the same rebuild pipeline as
+  skipped malformed, duplicate-ID, or duplicate-citekey paths, using the same rebuild pipeline as
   `uv run shardmind reindex-all` (the supported repair path after manual vault edits or index
   drift).
 - `shardmind_sync_index` incrementally synchronizes the derived SQLite index with changed, added,
   or removed vault files.
-- `shardmind_get_object`, `shardmind_list_objects`, and `shardmind_search` return `note_title` or
-  `paper_title` plus a `wikilink` file stem so MCP clients can create correct Obsidian links
-  without confusing frontmatter title with link target.
+- Object-returning tools (`shardmind_get_object`, `shardmind_list_objects`, `shardmind_search`,
+  `shardmind_get_links`, and write tools) return `note_title` or `paper_title` plus a `wikilink`
+  file stem so MCP clients can create valid `[[wikilink]]` references without confusing frontmatter
+  title with link target.
 - `shardmind_get_links` traverses resolved outgoing wikilinks, incoming backlinks/citations, and
   unresolved outgoing wikilink targets from the derived SQLite link graph.

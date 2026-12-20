@@ -12,7 +12,10 @@ from shardmind.vault.bootstrap import bootstrap_vault
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="shardmind")
+    parser = argparse.ArgumentParser(
+        prog="shardmind",
+        description="Local CLI helpers for the ShardMind MCP research memory server.",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("init-vault", help="Create the canonical ShardMind vault layout.")

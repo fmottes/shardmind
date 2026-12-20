@@ -26,9 +26,9 @@ from shardmind.models import (
     PaperCardProvenance,
     PaperCardSections,
 )
-from shardmind.obsidian_tags import normalize_tag_list
 from shardmind.paper_cards import ENRICHABLE_PAPER_CARD_SECTIONS
 from shardmind.schemas import SchemaStore
+from shardmind.tags import normalize_tag_list
 from shardmind.vault.bootstrap import VAULT_DIRS, bootstrap_vault
 from shardmind.vault.ids import note_id, paper_card_id, short_id, slugify
 from shardmind.vault.markdown import (
@@ -196,7 +196,7 @@ class VaultService:
         section: str | None = None,
     ) -> tuple[Note, str]:
         if section not in (None, "", "content", "Content"):
-            raise InvalidInputError("Milestone 2 only supports appending to the Content section.")
+            raise InvalidInputError("Appending currently supports only the Content section.")
         note, relative_path = self.read_note(note_id_value)
         appended = content.strip()
         if not appended:
