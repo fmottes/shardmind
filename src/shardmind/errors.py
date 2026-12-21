@@ -42,6 +42,11 @@ class DuplicateObjectError(ShardMindError):
         super().__init__("DUPLICATE_OBJECT", message)
 
 
+class EmbeddingsUnavailableError(ShardMindError):
+    def __init__(self, message: str):
+        super().__init__("EMBEDDINGS_UNAVAILABLE", message)
+
+
 class InternalError(ShardMindError):
     def __init__(self, message: str = "Unexpected server error."):
         super().__init__("INTERNAL_ERROR", message)

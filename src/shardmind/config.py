@@ -56,6 +56,45 @@ def default_state_dir(home: Path | None = None) -> Path:
     return base_home / ".local" / "state" / "shardmind"
 
 
+def _parse_non_negative_float(name: str, raw: str, default: float) -> float:
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    try:
+        value = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number, got {raw!r}.") from exc
+    if value < 0:
+        raise ValueError(f"{name} must be >= 0, got {value}.")
+    return value
+
+
+def _parse_optional_positive_int(name: str, raw: str) -> int | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        value = int(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}.") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be > 0, got {value}.")
+    return value
+
+
+def _parse_optional_score(name: str, raw: str) -> float | None:
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    try:
+        value = float(cleaned)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a number between -1.0 and 1.0, got {raw!r}.") from exc
+    if not -1.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be between -1.0 and 1.0, got {value}.")
+    return value
+
+
 @dataclass(slots=True)
 class Settings:
     project_root: Path | None
@@ -63,7 +102,16 @@ class Settings:
     sqlite_path: Path
     shared_path: Path
     default_note_destination: str = "inbox"
-    embedding_backend: str = "stub"
+    embedding_backend: str = "none"
+    embedding_model: str = ""
+    embedding_url: str = ""
+    embedding_api_key: str = ""
+    embedding_cache_dir: Path | None = None
+    embedding_idle_seconds: float = 300.0
+    embedding_dimensions: int | None = None
+    embedding_query_prefix: str = ""
+    embedding_document_prefix: str = ""
+    min_semantic_score: float | None = None
 
     @classmethod
     def load(cls) -> Settings:
@@ -83,8 +131,28 @@ class Settings:
             os.environ.get("SHARDMIND_DEFAULT_NOTE_DESTINATION") or "inbox"
         ).strip().lower() or "inbox"
         embedding_backend = (
-            os.environ.get("SHARDMIND_EMBEDDING_BACKEND") or "stub"
-        ).strip() or "stub"
+            os.environ.get("SHARDMIND_EMBEDDING_BACKEND") or "none"
+        ).strip() or "none"
+        embedding_model = (os.environ.get("SHARDMIND_EMBEDDING_MODEL") or "").strip()
+        embedding_url = (os.environ.get("SHARDMIND_EMBEDDING_URL") or "").strip()
+        embedding_api_key = (os.environ.get("SHARDMIND_EMBEDDING_API_KEY") or "").strip()
+        cache_dir_raw = (os.environ.get("SHARDMIND_EMBEDDING_CACHE_DIR") or "").strip()
+        embedding_cache_dir = Path(cache_dir_raw).expanduser() if cache_dir_raw else None
+        embedding_idle_seconds = _parse_non_negative_float(
+            "SHARDMIND_EMBEDDING_IDLE_SECONDS",
+            os.environ.get("SHARDMIND_EMBEDDING_IDLE_SECONDS") or "",
+            300.0,
+        )
+        embedding_dimensions = _parse_optional_positive_int(
+            "SHARDMIND_EMBEDDING_DIMENSIONS",
+            os.environ.get("SHARDMIND_EMBEDDING_DIMENSIONS") or "",
+        )
+        embedding_query_prefix = os.environ.get("SHARDMIND_EMBEDDING_QUERY_PREFIX") or ""
+        embedding_document_prefix = os.environ.get("SHARDMIND_EMBEDDING_DOCUMENT_PREFIX") or ""
+        min_semantic_score = _parse_optional_score(
+            "SHARDMIND_MIN_SEMANTIC_SCORE",
+            os.environ.get("SHARDMIND_MIN_SEMANTIC_SCORE") or "",
+        )
         return cls(
             project_root=project_root,
             vault_path=vault_path,
@@ -92,4 +160,13 @@ class Settings:
             shared_path=shared_path,
             default_note_destination=default_note_destination,
             embedding_backend=embedding_backend,
+            embedding_model=embedding_model,
+            embedding_url=embedding_url,
+            embedding_api_key=embedding_api_key,
+            embedding_cache_dir=embedding_cache_dir,
+            embedding_idle_seconds=embedding_idle_seconds,
+            embedding_dimensions=embedding_dimensions,
+            embedding_query_prefix=embedding_query_prefix,
+            embedding_document_prefix=embedding_document_prefix,
+            min_semantic_score=min_semantic_score,
         )

@@ -13,6 +13,7 @@ dependencies = ["jsonschema", "mcp>=1.26,<1.27"]
 
 [project.optional-dependencies]
 dev = ["mypy", "ruff"]
+semantic = ["fastembed", "numpy"]
 
 [project.scripts]
 shardmind = "shardmind.cli:main"
@@ -50,5 +51,16 @@ no_implicit_optional = true
 strict_equality = true
 
 [[tool.mypy.overrides]]
-module = ["jsonschema", "jsonschema.*", "mcp", "mcp.*", "anyio", "anyio.*"]
+module = [
+    "jsonschema",
+    "jsonschema.*",
+    "mcp",
+    "mcp.*",
+    "anyio",
+    "anyio.*",
+    "fastembed",
+    "fastembed.*",
+    "numpy",
+    "numpy.*",
+]
 ignore_missing_imports = true
