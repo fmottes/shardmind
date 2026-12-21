@@ -42,6 +42,7 @@ Run the supported local checks before opening a PR:
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run mypy src
 uv run python -m unittest discover -s tests -v
 uv build
 ```

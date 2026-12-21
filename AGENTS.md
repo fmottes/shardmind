@@ -70,6 +70,7 @@ intentionally deferred.
 ```bash
 UV_CACHE_DIR=.uv-cache uv run ruff check .
 UV_CACHE_DIR=.uv-cache uv run ruff format .
+UV_CACHE_DIR=.uv-cache uv run mypy src
 UV_CACHE_DIR=.uv-cache uv run python -m unittest discover -s tests -v
 UV_CACHE_DIR=.uv-cache uv run shardmind-mcp
 UV_CACHE_DIR=.uv-cache uv run shardmind serve-mcp

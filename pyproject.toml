@@ -12,7 +12,7 @@ authors = [{ name = "Francesco" }]
 dependencies = ["jsonschema", "mcp>=1.26,<1.27"]
 
 [project.optional-dependencies]
-dev = ["ruff"]
+dev = ["mypy", "ruff"]
 
 [project.scripts]
 shardmind = "shardmind.cli:main"
@@ -38,3 +38,17 @@ select = ["E", "F", "I", "B", "UP"]
 [tool.ruff.format]
 quote-style = "double"
 indent-style = "space"
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+warn_unreachable = true
+check_untyped_defs = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+strict_equality = true
+
+[[tool.mypy.overrides]]
+module = ["jsonschema", "jsonschema.*", "mcp", "mcp.*", "anyio", "anyio.*"]
+ignore_missing_imports = true

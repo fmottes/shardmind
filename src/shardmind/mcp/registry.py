@@ -51,14 +51,21 @@ def tool_spec(
     return decorator
 
 
-@cache
-def iter_tool_specs(tool_cls: type) -> tuple[ToolSpec, ...]:
+_TOOL_SPEC_CACHE: dict[type[Any], tuple[ToolSpec, ...]] = {}
+
+
+def iter_tool_specs(tool_cls: type[Any]) -> tuple[ToolSpec, ...]:
+    cached = _TOOL_SPEC_CACHE.get(tool_cls)
+    if cached is not None:
+        return cached
     specs: list[ToolSpec] = []
     for _, member in inspect.getmembers(tool_cls):
         spec = getattr(member, "__tool_spec__", None)
         if isinstance(spec, ToolSpec):
             specs.append(spec)
-    return tuple(sorted(specs, key=lambda spec: spec.exported_name))
+    result = tuple(sorted(specs, key=lambda spec: spec.exported_name))
+    _TOOL_SPEC_CACHE[tool_cls] = result
+    return result
 
 
 def dispatch_table(tools: object) -> dict[str, Callable[..., Any]]:

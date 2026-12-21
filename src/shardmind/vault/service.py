@@ -9,6 +9,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
+from typing import cast
 
 from shardmind.errors import (
     DuplicateObjectError,
@@ -151,12 +152,14 @@ class VaultService:
         paper_card = PaperCard(
             id=object_id,
             title=canonical_title,
-            authors=list(self._normalize_paper_card_metadata_value("authors", authors or [])),
-            year=self._normalize_paper_card_metadata_value("year", year),
+            authors=cast(
+                list[str], self._normalize_paper_card_metadata_value("authors", authors or [])
+            ),
+            year=cast(int | None, self._normalize_paper_card_metadata_value("year", year)),
             source=str(self._normalize_paper_card_metadata_value("source", source or "")),
             url=str(self._normalize_paper_card_metadata_value("url", clean_url)),
             citekey=normalized_citekey,
-            tags=list(self._normalize_paper_card_metadata_value("tags", tags or [])),
+            tags=cast(list[str], self._normalize_paper_card_metadata_value("tags", tags or [])),
             status=str(self._normalize_paper_card_metadata_value("status", status or "unread")),
             provenance=PaperCardProvenance(created_from=created_from),
             created_at=self._timestamp(now),
@@ -243,16 +246,16 @@ class VaultService:
                 note.sections.content = next_value
                 changed = True
                 updated_fields.append(field_label)
-        for field_name, value in (metadata or {}).items():
+        for field_name, meta_value in (metadata or {}).items():
             if field_name not in SAFE_NOTE_METADATA_FIELDS:
                 raise InvalidInputError(f"Unsupported note metadata field '{field_name}'.")
-            normalized_value = self._normalize_note_metadata_value(field_name, value)
-            current_value = getattr(note, field_name)
+            normalized_value = self._normalize_note_metadata_value(field_name, meta_value)
+            current_meta_value = getattr(note, field_name)
             field_label = f"metadata.{field_name}"
-            if mode == "fill-empty" and not self._is_empty(current_value):
+            if mode == "fill-empty" and not self._is_empty(current_meta_value):
                 skipped_fields.append(field_label)
                 continue
-            if normalized_value != current_value:
+            if normalized_value != current_meta_value:
                 setattr(note, field_name, normalized_value)
                 changed = True
                 updated_fields.append(field_label)
@@ -335,16 +338,16 @@ class VaultService:
                 setattr(paper_card.sections, section_name, next_value)
                 changed = True
                 updated_fields.append(field_label)
-        for field_name, value in (metadata or {}).items():
+        for field_name, meta_value in (metadata or {}).items():
             if field_name not in SAFE_PAPER_CARD_METADATA_FIELDS:
                 raise InvalidInputError(f"Unsupported paper card metadata field '{field_name}'.")
-            normalized_value = self._normalize_paper_card_metadata_value(field_name, value)
-            current_value = getattr(paper_card, field_name)
+            normalized_value = self._normalize_paper_card_metadata_value(field_name, meta_value)
+            current_meta_value = getattr(paper_card, field_name)
             field_label = f"metadata.{field_name}"
-            if mode == "fill-empty" and not self._is_empty(current_value):
+            if mode == "fill-empty" and not self._is_empty(current_meta_value):
                 skipped_fields.append(field_label)
                 continue
-            if normalized_value != current_value:
+            if normalized_value != current_meta_value:
                 setattr(paper_card, field_name, normalized_value)
                 changed = True
                 updated_fields.append(field_label)
@@ -1041,6 +1044,7 @@ class VaultService:
         if expected_type is None:
             raise ValueError(f"Path '{path}' is outside the indexable vault roots.")
         payload = path.read_text(encoding="utf-8")
+        record: ObjectRecord
         if expected_type == "paper-card":
             record = parse_paper_card(payload)
         else:

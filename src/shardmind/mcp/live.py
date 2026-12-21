@@ -79,9 +79,11 @@ class LiveReconciler:
         scan_cache_holder: ScanCacheHolder,
     ) -> tuple[str, tuple[ObjectRecord, str] | None]:
         def get_scan_cache() -> dict[str, tuple[ObjectRecord, str]]:
-            if scan_cache_holder[0] is None:
-                scan_cache_holder[0] = self.vault.build_vault_id_map()
-            return scan_cache_holder[0]
+            cached = scan_cache_holder[0]
+            if cached is None:
+                cached = self.vault.build_vault_id_map()
+                scan_cache_holder[0] = cached
+            return cached
 
         return self.vault.reconcile_index_entry_fast(
             doc_id,
@@ -526,7 +528,10 @@ class LiveReconciler:
                 limit=limit,
             )
             tags = [str(row["tag"]) for row in rows]
-            tag_counts = {str(row["tag"]): int(row["count"]) for row in rows}
+            tag_counts = {
+                str(row["tag"]): count if isinstance(count := row["count"], int) else 0
+                for row in rows
+            }
             return tags, tag_counts
         tags = sorted(counts, key=lambda t: (t.casefold(), t))[:limit]
         return tags, {tag: counts[tag] for tag in tags}
