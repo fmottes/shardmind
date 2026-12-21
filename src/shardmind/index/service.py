@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
-from shardmind.embeddings.base import EmbeddingProvider
+from shardmind.embeddings.base import (
+    EmbeddingError,
+    EmbeddingProvider,
+    EmbeddingUnavailableError,
+    default_min_semantic_score,
+)
+from shardmind.errors import EmbeddingsUnavailableError
 from shardmind.index.graph import (
     fold_text,
     links_for_object,
@@ -28,12 +36,18 @@ from shardmind.index.graph import (
     live_incoming_sections_for_record as _live_incoming_sections_for_record,
 )
 from shardmind.index.schema import SCHEMA_VERSION, initialize_schema
-from shardmind.index.search import encode_tags, path_scope_clause, search_documents
+from shardmind.index.search import (
+    encode_tags,
+    fuse_hybrid_results,
+    path_scope_clause,
+    search_documents,
+)
 from shardmind.index.vectors import (
     EmbeddingChunkSpec,
     EmbeddingSyncReport,
     build_embedding_chunks,
     prune_stale_embeddings,
+    search_vectors,
     sync_document_embeddings,
 )
 from shardmind.index.vectors import (
@@ -43,7 +57,11 @@ from shardmind.models import Note, ObjectRecord, PaperCard, SearchResult
 from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
 from shardmind.vault.ids import slugify
 
-__all__ = ["SCHEMA_VERSION", "IndexService"]
+LOGGER = logging.getLogger(__name__)
+SearchMode = Literal["hybrid", "lexical", "semantic"]
+_QUERY_VECTOR_CACHE_MAX = 32
+
+__all__ = ["SCHEMA_VERSION", "IndexService", "SearchMode"]
 
 
 class IndexService:
@@ -436,6 +454,149 @@ class IndexService:
         rows = self._require_connection().execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
+    def effective_min_semantic_score(self) -> float:
+        if self.min_semantic_score is not None:
+            return self.min_semantic_score
+        if self.embedding_provider is None:
+            return 0.0
+        return default_min_semantic_score(
+            self.embedding_provider.model_id,
+            self.embedding_provider.backend_name,
+        )
+
+    def _embed_query_cached(self, query: str) -> list[float]:
+        if self.embedding_provider is None:
+            raise EmbeddingUnavailableError("Embedding provider is not configured.")
+        cache_key = (self.embedding_provider.model_id, query)
+        cached = self._query_vector_cache.get(cache_key)
+        if cached is not None:
+            self._query_vector_cache.move_to_end(cache_key)
+            return cached
+        vector = self.embedding_provider.embed_query(query)
+        self._query_vector_cache[cache_key] = vector
+        if len(self._query_vector_cache) > _QUERY_VECTOR_CACHE_MAX:
+            self._query_vector_cache.popitem(last=False)
+        return vector
+
+    def search_with_mode(
+        self,
+        query: str,
+        object_types: list[str] | None = None,
+        path_scope: str | None = None,
+        top_k: int = 10,
+        tags: list[str] | None = None,
+        *,
+        status: str | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        offset: int = 0,
+        search_mode: SearchMode | None = None,
+    ) -> tuple[list[SearchResult], SearchMode]:
+        connection = self._require_connection()
+        requested: SearchMode = search_mode or "hybrid"
+        if requested == "lexical":
+            results = search_documents(
+                connection,
+                query,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=top_k,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                offset=offset,
+            )
+            return results, "lexical"
+
+        if requested == "semantic":
+            if self.embedding_provider is None:
+                raise EmbeddingsUnavailableError(
+                    "Semantic search requires an active embedding backend "
+                    "(set SHARDMIND_EMBEDDING_BACKEND)."
+                )
+            try:
+                query_vector = self._embed_query_cached(query)
+            except EmbeddingError as exc:
+                raise EmbeddingsUnavailableError(f"Semantic search unavailable: {exc}") from exc
+            candidate_k = min(500, max(50, top_k + offset))
+            sem_hits = search_vectors(
+                connection,
+                query_vector,
+                self.embedding_provider.model_id,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=candidate_k,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                min_score=self.effective_min_semantic_score(),
+            )
+            return sem_hits[offset : offset + top_k], "semantic"
+
+        if self.embedding_provider is None:
+            results = search_documents(
+                connection,
+                query,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=top_k,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                offset=offset,
+            )
+            return results, "lexical"
+
+        candidate_k = min(500, max(50, (top_k + offset) * 3))
+        lexical_hits = search_documents(
+            connection,
+            query,
+            object_types=object_types,
+            path_scope=path_scope,
+            top_k=candidate_k,
+            tags=tags,
+            status=status,
+            year=year,
+            year_min=year_min,
+            year_max=year_max,
+            offset=0,
+        )
+        try:
+            query_vector = self._embed_query_cached(query)
+            semantic_hits = search_vectors(
+                connection,
+                query_vector,
+                self.embedding_provider.model_id,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=candidate_k,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                min_score=self.effective_min_semantic_score(),
+            )
+        except EmbeddingError as exc:
+            LOGGER.warning("Semantic search unavailable; falling back to lexical: %s", exc)
+            return lexical_hits[offset : offset + top_k], "lexical"
+
+        if lexical_hits and semantic_hits:
+            fused = fuse_hybrid_results(lexical_hits, semantic_hits)
+            return fused[offset : offset + top_k], "hybrid"
+        if lexical_hits:
+            return lexical_hits[offset : offset + top_k], "hybrid"
+        if semantic_hits:
+            return semantic_hits[offset : offset + top_k], "hybrid"
+        return [], "hybrid"
+
     def search(
         self,
         query: str,
@@ -449,9 +610,9 @@ class IndexService:
         year_min: int | None = None,
         year_max: int | None = None,
         offset: int = 0,
+        search_mode: SearchMode | None = None,
     ) -> list[SearchResult]:
-        return search_documents(
-            self._require_connection(),
+        results, _ = self.search_with_mode(
             query,
             object_types=object_types,
             path_scope=path_scope,
@@ -462,7 +623,9 @@ class IndexService:
             year_min=year_min,
             year_max=year_max,
             offset=offset,
+            search_mode=search_mode,
         )
+        return results
 
     def get_outgoing_links(
         self,

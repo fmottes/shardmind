@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 from typing import Literal
 
 from shardmind.errors import ShardMindError
-from shardmind.index.service import IndexService
+from shardmind.index.service import IndexService, SearchMode
 from shardmind.mcp.context import (
     CONTEXT_SEPARATOR,
     estimate_tokens,
@@ -185,7 +185,7 @@ class LiveReconciler:
                 return live_objects[:limit]
         return live_objects[:limit]
 
-    def search_live_results(
+    def search_live_results_with_mode(
         self,
         *,
         query: str,
@@ -198,15 +198,17 @@ class LiveReconciler:
         year_min: int | None = None,
         year_max: int | None = None,
         offset: int = 0,
-    ) -> list[SearchResult]:
+        search_mode: SearchMode | None = None,
+    ) -> tuple[list[SearchResult], SearchMode]:
         scan_cache_holder: ScanCacheHolder = [None]
         requested_tags = [tag.casefold() for tag in (tags or [])]
         reindexed_ids: set[str] = set()
         live_results: list[SearchResult] = []
+        effective_mode: SearchMode = search_mode or "hybrid"
         for _ in range(64):
             stale_found = False
             live_results = []
-            indexed_results = self.index.search(
+            indexed_results, effective_mode = self.index.search_with_mode(
                 query=query,
                 object_types=list(object_types) if object_types is not None else None,
                 path_scope=path_scope,
@@ -217,6 +219,7 @@ class LiveReconciler:
                 year_min=year_min,
                 year_max=year_max,
                 offset=offset,
+                search_mode=search_mode,
             )
             for candidate in indexed_results:
                 stat = self.index.get_document_stat(candidate.id)
@@ -261,8 +264,38 @@ class LiveReconciler:
                     continue
                 live_results.append(candidate)
             if not stale_found:
-                return live_results[:top_k]
-        return live_results[:top_k]
+                return live_results[:top_k], effective_mode
+        return live_results[:top_k], effective_mode
+
+    def search_live_results(
+        self,
+        *,
+        query: str,
+        object_types: list[ObjectType] | None,
+        path_scope: str | None,
+        top_k: int,
+        tags: list[str] | None,
+        status: PaperStatus | None = None,
+        year: int | None = None,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        offset: int = 0,
+        search_mode: SearchMode | None = None,
+    ) -> list[SearchResult]:
+        results, _ = self.search_live_results_with_mode(
+            query=query,
+            object_types=object_types,
+            path_scope=path_scope,
+            top_k=top_k,
+            tags=tags,
+            status=status,
+            year=year,
+            year_min=year_min,
+            year_max=year_max,
+            offset=offset,
+            search_mode=search_mode,
+        )
+        return results
 
     def format_link_node(
         self,
@@ -548,6 +581,7 @@ class LiveReconciler:
         object_types: list[ObjectType] | None,
         path_scope: str | None,
         tags: list[str] | None,
+        search_mode: SearchMode | None = None,
     ) -> dict[str, object]:
         explicit_records: dict[str, tuple[ObjectRecord, str]] = {}
         for seed_id in explicit_seed_ids:
@@ -561,17 +595,20 @@ class LiveReconciler:
                 path_scope=path_scope,
                 top_k=min(50, max(max_objects, 10)),
                 tags=tags,
+                search_mode=search_mode,
             )
 
         seed_weights: dict[str, float] = {}
         for seed_id in explicit_seed_ids:
             seed_weights[seed_id] = seed_weights.get(seed_id, 0.0) + 1.0
-        max_bm25 = max((hit.score for hit in search_hits), default=0.0)
+        max_hit_score = max((hit.score for hit in search_hits), default=0.0)
         search_id_set: set[str] = set()
-        for hit in search_hits:
+        for rank, hit in enumerate(search_hits, start=1):
             search_id_set.add(hit.id)
-            bm25_weight = 1.0 if max_bm25 <= 0.0 else (0.3 + 0.7 * (hit.score / max_bm25))
-            seed_weights[hit.id] = seed_weights.get(hit.id, 0.0) + bm25_weight
+            score_ratio = 1.0 if max_hit_score <= 0.0 else max(0.0, hit.score / max_hit_score)
+            rank_decay = 1.0 / (1.0 + 0.25 * (rank - 1))
+            seed_weight = max(0.05, (score_ratio**2) * rank_decay)
+            seed_weights[hit.id] = seed_weights.get(hit.id, 0.0) + seed_weight
 
         if not seed_weights:
             return {

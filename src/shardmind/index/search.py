@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Sequence
 
 from shardmind.models import SearchResult
+
+RRF_K = 30
+RRF_LEXICAL_WEIGHT = 1.15
+RRF_SEMANTIC_WEIGHT = 1.0
 
 
 def path_scope_clause(
@@ -255,3 +260,81 @@ def search_documents(
             return []
         raise
     return collapse_search_results(rows, top_k)
+
+
+def fuse_hybrid_results(
+    lexical_results: Sequence[SearchResult],
+    semantic_results: Sequence[SearchResult],
+    *,
+    k: int = RRF_K,
+    lexical_weight: float = RRF_LEXICAL_WEIGHT,
+    semantic_weight: float = RRF_SEMANTIC_WEIGHT,
+) -> list[SearchResult]:
+    """Fuse ranked lexical and semantic lists using normalized Reciprocal Rank Fusion."""
+    lex_ranks: dict[str, tuple[int, SearchResult]] = {
+        result.id: (rank, result) for rank, result in enumerate(lexical_results, start=1)
+    }
+    sem_ranks: dict[str, tuple[int, SearchResult]] = {
+        result.id: (rank, result) for rank, result in enumerate(semantic_results, start=1)
+    }
+    all_ids = set(lex_ranks) | set(sem_ranks)
+    if not all_ids:
+        return []
+
+    max_raw = (lexical_weight + semantic_weight) / (k + 1)
+    fused: list[tuple[float, int, int, str, SearchResult]] = []
+    for doc_id in all_ids:
+        lex_entry = lex_ranks.get(doc_id)
+        sem_entry = sem_ranks.get(doc_id)
+        r_lex = lex_entry[0] if lex_entry is not None else 0
+        r_sem = sem_entry[0] if sem_entry is not None else 0
+        raw = (lexical_weight / (k + r_lex) if r_lex else 0.0) + (
+            semantic_weight / (k + r_sem) if r_sem else 0.0
+        )
+        score = raw / max_raw if max_raw > 0.0 else 0.0
+        if lex_entry is not None and sem_entry is not None:
+            lex_res = lex_entry[1]
+            sem_res = sem_entry[1]
+            merged_sections = list(lex_res.matched_sections)
+            for section in sem_res.matched_sections:
+                if section not in merged_sections:
+                    merged_sections.append(section)
+            chosen = SearchResult(
+                id=lex_res.id,
+                type=lex_res.type,
+                title=lex_res.title,
+                path=lex_res.path,
+                score=score,
+                matched_sections=merged_sections,
+                snippet=lex_res.snippet,
+                tags=list(lex_res.tags),
+            )
+        elif lex_entry is not None:
+            lex_res = lex_entry[1]
+            chosen = SearchResult(
+                id=lex_res.id,
+                type=lex_res.type,
+                title=lex_res.title,
+                path=lex_res.path,
+                score=score,
+                matched_sections=list(lex_res.matched_sections),
+                snippet=lex_res.snippet,
+                tags=list(lex_res.tags),
+            )
+        else:
+            assert sem_entry is not None
+            sem_res = sem_entry[1]
+            chosen = SearchResult(
+                id=sem_res.id,
+                type=sem_res.type,
+                title=sem_res.title,
+                path=sem_res.path,
+                score=score,
+                matched_sections=list(sem_res.matched_sections),
+                snippet=sem_res.snippet,
+                tags=list(sem_res.tags),
+            )
+        fused.append((score, r_lex or 10**9, r_sem or 10**9, doc_id, chosen))
+
+    fused.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
+    return [item[4] for item in fused]

@@ -9,7 +9,7 @@ from typing import Annotated, Any, Literal
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator
 
 from shardmind.errors import InternalError, InvalidInputError, ShardMindError
-from shardmind.index.service import IndexService
+from shardmind.index.service import IndexService, SearchMode
 from shardmind.mcp.live import LiveReconciler, PaperStatus, ScanCacheHolder
 from shardmind.mcp.registry import invoke_registered_tool, tool_spec
 from shardmind.models import (
@@ -689,7 +689,12 @@ class KnowledgeTools:
         self,
         query: Annotated[
             str | None,
-            Field(description="Optional lexical search query used to collect seed objects."),
+            Field(
+                description=(
+                    "Optional search query used to collect seed objects "
+                    "(hybrid semantic + lexical when embeddings are enabled)."
+                )
+            ),
         ] = None,
         seed_ids: Annotated[
             list[str] | None,
@@ -762,6 +767,17 @@ class KnowledgeTools:
                 )
             ),
         ] = None,
+        search_mode: Annotated[
+            SearchMode | None,
+            Field(
+                description=(
+                    "Optional retrieval mode for query seeding: 'hybrid' (default, fuses "
+                    "semantic + BM25 and degrades to lexical when embeddings are disabled), "
+                    "'lexical' (FTS5/BM25 only), or 'semantic' (embeddings only; errors if "
+                    "unavailable)."
+                )
+            ),
+        ] = None,
     ) -> dict[str, object]:
         """Assemble token-budgeted full context ranked by Personalized PageRank.
 
@@ -794,6 +810,7 @@ class KnowledgeTools:
                 object_types=object_types,
                 path_scope=path_scope,
                 tags=tags,
+                search_mode=search_mode,
             )
             return {"ok": True, "result": result}
 
@@ -877,7 +894,8 @@ class KnowledgeTools:
 
         def run() -> dict[str, object]:
             records, skipped_paths = self.vault.list_indexable_objects_with_stats()
-            duplicate_paths = self.index.rebuild(records)
+            duplicate_paths = self.index.rebuild(records, embed=False)
+            embed_report = self.index.backfill_embeddings()
             all_skipped = [*skipped_paths, *duplicate_paths]
             return {
                 "ok": True,
@@ -885,6 +903,7 @@ class KnowledgeTools:
                     "indexed_count": len(records) - len(duplicate_paths),
                     "skipped_paths": all_skipped,
                     "skipped_count": len(all_skipped),
+                    **embed_report.to_dict(),
                 },
             }
 
@@ -1022,7 +1041,11 @@ class KnowledgeTools:
         self,
         query: Annotated[
             str,
-            Field(description="Lexical search query string."),
+            Field(
+                description=(
+                    "Search query string (hybrid semantic + lexical when embeddings are enabled)."
+                )
+            ),
         ],
         object_types: Annotated[
             list[Literal["note", "paper-card"]] | None,
@@ -1060,15 +1083,26 @@ class KnowledgeTools:
             StrictInt,
             Field(ge=0, description="Number of ranked results to skip for pagination."),
         ] = 0,
+        search_mode: Annotated[
+            SearchMode | None,
+            Field(
+                description=(
+                    "Optional retrieval mode: 'hybrid' (default, fuses semantic + BM25 and "
+                    "degrades to lexical when embeddings are disabled), 'lexical' (FTS5/BM25 "
+                    "only), or 'semantic' (embeddings only; errors if unavailable)."
+                )
+            ),
+        ] = None,
     ) -> dict[str, object]:
-        """Run cross-section lexical search returning lightweight metadata and snippets.
+        """Run hybrid semantic + lexical search returning lightweight metadata and snippets.
 
-        Supports multi-term AND across sections, quoted phrases, and Porter stemming.
+        Uses Reciprocal Rank Fusion when embeddings are enabled; supports multi-term AND across
+        sections, quoted phrases, and Porter stemming.
         """
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(query, "query")
-            results = self.live.search_live_results(
+            results, effective_mode = self.live.search_live_results_with_mode(
                 query=query,
                 object_types=object_types,
                 path_scope=path_scope,
@@ -1079,6 +1113,7 @@ class KnowledgeTools:
                 year_min=year_min,
                 year_max=year_max,
                 offset=offset,
+                search_mode=search_mode,
             )
             return {
                 "ok": True,
@@ -1086,6 +1121,7 @@ class KnowledgeTools:
                     "query": query,
                     "results": [result.to_dict() for result in results],
                     "top_k": top_k,
+                    "search_mode": effective_mode,
                 },
             }
 
