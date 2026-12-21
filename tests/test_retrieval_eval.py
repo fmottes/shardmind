@@ -37,11 +37,10 @@ class RetrievalEvalTest(unittest.TestCase):
         report = run_retrieval_eval()
         categories = report["categories"]
 
-        # v0.3.0 baseline: per-section FTS5 AND misses queries whose terms span sections
-        # (e.g., Title + Summary), keeping lexical R@5 at 0.773 and MRR@5 at 0.818.
+        # Cross-section multi-term FTS5 matching scores R@5=1.000 and MRR@5=1.000.
         lexical = categories["lexical"]
-        self.assertGreaterEqual(lexical["recall_at_5"], 0.70, lexical)
-        self.assertGreaterEqual(lexical["mrr_at_5"], 0.75, lexical)
+        self.assertGreaterEqual(lexical["recall_at_5"], 0.95, lexical)
+        self.assertGreaterEqual(lexical["mrr_at_5"], 0.95, lexical)
 
         # v0.3.0 baseline: R@5=0.906, R@K=0.969, zero exclusions.
         context_graph = categories["context_graph"]

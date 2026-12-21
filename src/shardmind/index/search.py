@@ -19,9 +19,10 @@ def path_scope_clause(
     return (f"({column} = ? OR {column} LIKE ? ESCAPE '\\')", [normalized, f"{escaped}/%"])
 
 
-def build_fts_query(raw_query: str) -> str:
-    """Convert raw user query text into a safe FTS5 MATCH expression."""
+def parse_fts_terms(raw_query: str) -> list[str]:
+    """Parse raw user query text into deduplicated quoted phrases and tokens."""
     terms: list[str] = []
+    seen: set[str] = set()
     length = len(raw_query)
     i = 0
     while i < length:
@@ -35,7 +36,10 @@ def build_fts_query(raw_query: str) -> str:
                 continue
             phrase = raw_query[i + 1 : close_idx].strip()
             if phrase:
-                terms.append(phrase)
+                key = phrase.casefold()
+                if key not in seen:
+                    seen.add(key)
+                    terms.append(phrase)
             i = close_idx + 1
             continue
         start = i
@@ -43,14 +47,24 @@ def build_fts_query(raw_query: str) -> str:
             i += 1
         token = raw_query[start:i].strip()
         if token:
-            terms.append(token)
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                terms.append(token)
+    return terms
+
+
+def _quote_fts_term(term: str) -> str:
+    escaped = term.replace('"', '""')
+    return f'"{escaped}"'
+
+
+def build_fts_query(raw_query: str) -> str:
+    """Convert raw user query text into a safe FTS5 MATCH expression."""
+    terms = parse_fts_terms(raw_query)
     if not terms:
         return ""
-    parts: list[str] = []
-    for term in terms:
-        escaped = term.replace('"', '""')
-        parts.append(f'"{escaped}"')
-    return " ".join(parts)
+    return " ".join(_quote_fts_term(term) for term in terms)
 
 
 def encode_tags(tags: list[str]) -> str:
@@ -70,10 +84,12 @@ def bm25_score(rank: float) -> float:
 
 def collapse_search_results(rows: list[sqlite3.Row], top_k: int) -> list[SearchResult]:
     collapsed: dict[str, SearchResult] = {}
-    best_ranks: dict[str, float] = {}
+    doc_ranks: dict[str, float] = {}
+    best_chunk_ranks: dict[str, float] = {}
     for row in rows:
         document_id = str(row["id"])
-        rank = float(row["rank"])
+        chunk_rank = float(row["rank"])
+        doc_rank = float(row["doc_rank"]) if "doc_rank" in row.keys() else chunk_rank
         snippet = str(row["snippet"] or row["content"][:200])
         section_name = str(row["section_name"])
         if document_id not in collapsed:
@@ -82,21 +98,21 @@ def collapse_search_results(rows: list[sqlite3.Row], top_k: int) -> list[SearchR
                 type=str(row["type"]),
                 title=str(row["title"]),
                 path=str(row["path"]),
-                score=bm25_score(rank),
+                score=bm25_score(doc_rank),
                 matched_sections=[section_name],
                 snippet=snippet,
                 tags=decode_tags(str(row["tags"])),
             )
-            best_ranks[document_id] = rank
+            doc_ranks[document_id] = doc_rank
+            best_chunk_ranks[document_id] = chunk_rank
             continue
         result = collapsed[document_id]
         if section_name not in result.matched_sections:
             result.matched_sections.append(section_name)
-        if rank < best_ranks[document_id]:
-            result.score = bm25_score(rank)
+        if chunk_rank < best_chunk_ranks[document_id]:
             result.snippet = snippet
-            best_ranks[document_id] = rank
-    ordered_ids = sorted(best_ranks, key=best_ranks.__getitem__)
+            best_chunk_ranks[document_id] = chunk_rank
+    ordered_ids = sorted(doc_ranks, key=lambda doc_id: (doc_ranks[doc_id], doc_id))
     return [collapsed[document_id] for document_id in ordered_ids[:top_k]]
 
 
@@ -114,22 +130,22 @@ def search_documents(
     year_max: int | None = None,
     offset: int = 0,
 ) -> list[SearchResult]:
-    """Run section-weighted FTS5 BM25 search with optional metadata filters."""
-    fts_query = build_fts_query(query)
-    if not fts_query:
+    """Run section-weighted document-level FTS5 BM25 search with optional metadata filters."""
+    terms = parse_fts_terms(query)
+    if not terms:
         return []
     filters: list[str] = []
-    params: list[object] = [fts_query]
+    filter_params: list[object] = []
     if object_types:
         placeholders = ", ".join(["?"] * len(object_types))
         filters.append(f"d.type IN ({placeholders})")
-        params.extend(object_types)
+        filter_params.extend(object_types)
     if path_scope:
         scoped = path_scope_clause(path_scope, column="d.path")
         if scoped is not None:
             clause, scope_params = scoped
             filters.append(clause)
-            params.extend(scope_params)
+            filter_params.extend(scope_params)
     for index, tag in enumerate(tags or []):
         alias = f"t{index}"
         filters.append(
@@ -139,22 +155,36 @@ def search_documents(
             f"AND {alias}.tag = ? COLLATE NOCASE"
             ")"
         )
-        params.append(tag)
+        filter_params.append(tag)
     if status is not None:
         filters.append("d.status = ?")
-        params.append(status)
+        filter_params.append(status)
     if year is not None:
         filters.append("d.year = ?")
-        params.append(year)
+        filter_params.append(year)
     if year_min is not None:
         filters.append("d.year >= ?")
-        params.append(year_min)
+        filter_params.append(year_min)
     if year_max is not None:
         filters.append("d.year <= ?")
-        params.append(year_max)
+        filter_params.append(year_max)
     where_clause = f"AND {' AND '.join(filters)}" if filters else ""
+    quoted_terms = [_quote_fts_term(term) for term in terms]
+    if len(quoted_terms) == 1:
+        params: list[object] = [quoted_terms[0], *filter_params, top_k, offset]
+        cte_prefix = "WITH "
+        candidate_join = ""
+    else:
+        intersect_sql = " INTERSECT ".join(
+            "SELECT document_id AS id FROM chunks_fts WHERE chunks_fts MATCH ?"
+            for _ in quoted_terms
+        )
+        or_match_expr = " OR ".join(quoted_terms)
+        params = [*quoted_terms, or_match_expr, *filter_params, top_k, offset]
+        cte_prefix = f"WITH candidate_docs AS MATERIALIZED ({intersect_sql}),\n        "
+        candidate_join = "JOIN candidate_docs cd ON cd.id = chunks_fts.document_id\n            "
     sql = f"""
-        WITH matched AS MATERIALIZED (
+        {cte_prefix}matched AS MATERIALIZED (
             SELECT
                 d.id,
                 d.type,
@@ -172,28 +202,33 @@ def search_documents(
                     ELSE 1.0
                 END AS rank
             FROM chunks_fts
-            JOIN documents d ON d.id = chunks_fts.document_id
+            {candidate_join}JOIN documents d ON d.id = chunks_fts.document_id
             WHERE chunks_fts MATCH ?
             {where_clause}
         ),
         top_docs AS (
-            SELECT id, MIN(rank) AS best_rank
+            SELECT
+                id,
+                MIN(rank) + 0.25 * (SUM(rank) - MIN(rank)) AS doc_rank
             FROM matched
             GROUP BY id
-            ORDER BY best_rank ASC
+            ORDER BY doc_rank ASC, id ASC
             LIMIT ? OFFSET ?
         )
-        SELECT m.*
+        SELECT m.*, td.doc_rank
         FROM matched m
         JOIN top_docs td ON td.id = m.id
-        ORDER BY td.best_rank ASC, m.rank ASC
+        ORDER BY td.doc_rank ASC, m.id ASC, m.rank ASC
     """
-    params.extend([top_k, offset])
     try:
         rows = connection.execute(sql, params).fetchall()
     except sqlite3.OperationalError as exc:
         message = str(exc).lower()
-        if "fts5" in message or "malformed match" in message:
+        if (
+            "fts5" in message
+            or "malformed match" in message
+            or "too many terms in compound select" in message
+        ):
             return []
         raise
     return collapse_search_results(rows, top_k)

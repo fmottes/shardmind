@@ -357,6 +357,94 @@ class IndexServiceTest(unittest.TestCase):
         self.assertEqual([item.id for item in results], [strong.id, weak.id])
         self.assertGreater(results[0].score, results[1].score)
 
+    def test_search_matches_multi_term_query_across_sections(self) -> None:
+        paper, paper_path = self.runtime.vault.create_paper_card(
+            title="HippoRAG: Neurobiologically Inspired Long-Term Memory",
+            sections={"summary": "Combines open IE with Personalized PageRank over graphs."},
+        )
+        partial, partial_path = self.runtime.vault.create_paper_card(
+            title="HippoRAG Follow-up",
+            sections={"summary": "Explores entity canonicalization only."},
+        )
+        self.runtime.index.reindex_object(paper, paper_path)
+        self.runtime.index.reindex_object(partial, partial_path)
+
+        results = self.runtime.index.search("HippoRAG Personalized PageRank", top_k=5)
+        self.assertEqual([item.id for item in results], [paper.id])
+        self.assertIn("Title", results[0].matched_sections)
+        self.assertIn("Summary", results[0].matched_sections)
+
+    def test_search_matches_quoted_phrases_across_sections_and_enforces_adjacency(self) -> None:
+        matching, matching_path = self.runtime.vault.create_paper_card(
+            title="Efficient Streaming with Attention Sinks",
+            sections={"summary": "Maintains a sliding window for long generation."},
+        )
+        non_adjacent, non_adjacent_path = self.runtime.vault.create_paper_card(
+            title="Attention across distributed sinks",
+            sections={"summary": "Uses a sliding window cache."},
+        )
+        self.runtime.index.reindex_object(matching, matching_path)
+        self.runtime.index.reindex_object(non_adjacent, non_adjacent_path)
+
+        results = self.runtime.index.search('"attention sinks" "sliding window"', top_k=5)
+        self.assertEqual([item.id for item in results], [matching.id])
+        self.assertIn("Title", results[0].matched_sections)
+        self.assertIn("Summary", results[0].matched_sections)
+
+    def test_search_multi_term_respects_filters_and_offset(self) -> None:
+        first, first_path = self.runtime.vault.create_paper_card(
+            title="SnapKV Prefill Study",
+            tags=["kv-cache"],
+            sections={"summary": "Observation window selection cuts memory."},
+        )
+        second, second_path = self.runtime.vault.create_paper_card(
+            title="SnapKV Variant",
+            tags=["kv-cache"],
+            sections={"summary": "Observation window pooling reduces latency."},
+        )
+        note, note_path = self.runtime.vault.create_note(
+            title="Prefill Notes",
+            tags=["kv-cache"],
+            content="Observation window pooling notes.",
+        )
+        other_tag, other_tag_path = self.runtime.vault.create_paper_card(
+            title="Prefill Unrelated Tag",
+            tags=["other"],
+            sections={"summary": "Observation window details."},
+        )
+        for rec, rel in (
+            (first, first_path),
+            (second, second_path),
+            (note, note_path),
+            (other_tag, other_tag_path),
+        ):
+            self.runtime.index.reindex_object(rec, rel)
+
+        filtered = self.runtime.index.search(
+            "observation window prefill",
+            object_types=["paper-card"],
+            tags=["kv-cache"],
+            top_k=5,
+        )
+        self.assertEqual([item.id for item in filtered], [first.id])
+
+        all_kv = self.runtime.index.search(
+            "observation window",
+            object_types=["paper-card"],
+            tags=["kv-cache"],
+            top_k=5,
+        )
+        self.assertEqual({item.id for item in all_kv}, {first.id, second.id})
+
+        paged = self.runtime.index.search(
+            "observation window",
+            object_types=["paper-card"],
+            tags=["kv-cache"],
+            top_k=5,
+            offset=1,
+        )
+        self.assertEqual([item.id for item in paged], [all_kv[1].id])
+
     def test_path_scope_enforces_directory_boundary_and_escapes_wildcards(self) -> None:
         inbox_note, inbox_path = self.runtime.vault.create_note(
             title="Inbox match",
