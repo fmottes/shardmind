@@ -35,7 +35,7 @@ def parse_fts_terms(raw_query: str) -> list[str]:
                 i += 1
                 continue
             phrase = raw_query[i + 1 : close_idx].strip()
-            if phrase:
+            if phrase and any(ch.isalnum() for ch in phrase):
                 key = phrase.casefold()
                 if key not in seen:
                     seen.add(key)
@@ -46,7 +46,7 @@ def parse_fts_terms(raw_query: str) -> list[str]:
         while i < length and not raw_query[i].isspace() and raw_query[i] != '"':
             i += 1
         token = raw_query[start:i].strip()
-        if token:
+        if token and any(ch.isalnum() for ch in token):
             key = token.casefold()
             if key not in seen:
                 seen.add(key)

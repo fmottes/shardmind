@@ -445,6 +445,22 @@ class IndexServiceTest(unittest.TestCase):
         )
         self.assertEqual([item.id for item in paged], [all_kv[1].id])
 
+    def test_search_ignores_standalone_punctuation_tokens(self) -> None:
+        paper, paper_path = self.runtime.vault.create_paper_card(
+            title="HippoRAG Memory",
+            sections={"summary": "Uses Personalized PageRank over graphs."},
+        )
+        self.runtime.index.reindex_object(paper, paper_path)
+
+        for query in ("HippoRAG + PageRank", "HippoRAG — PageRank", "HippoRAG / PageRank"):
+            with self.subTest(query=query):
+                results = self.runtime.index.search(query, top_k=5)
+                self.assertEqual([item.id for item in results], [paper.id])
+
+        for empty_query in ("---", "+ /", '"---"'):
+            with self.subTest(query=empty_query):
+                self.assertEqual(self.runtime.index.search(empty_query, top_k=5), [])
+
     def test_path_scope_enforces_directory_boundary_and_escapes_wildcards(self) -> None:
         inbox_note, inbox_path = self.runtime.vault.create_note(
             title="Inbox match",
