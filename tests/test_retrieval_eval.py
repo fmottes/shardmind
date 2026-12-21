@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import json
+import unittest
+from pathlib import Path
+
+from evals.retrieval_eval import DEFAULT_FIXTURE_PATH, run_retrieval_eval
+from shardmind.vault.links import extract_wikilinks
+
+
+class RetrievalEvalTest(unittest.TestCase):
+    def test_fixture_wikilinks_resolve(self) -> None:
+        fixture = json.loads(DEFAULT_FIXTURE_PATH.read_text(encoding="utf-8"))
+        objects = fixture["objects"]
+        valid_stems = {Path(obj["relative_path"]).stem.casefold() for obj in objects}
+        valid_paths = {obj["relative_path"].removesuffix(".md").casefold() for obj in objects}
+
+        unresolved: list[tuple[str, str]] = []
+        for obj in objects:
+            texts: list[str] = []
+            if obj["type"] == "note":
+                texts.append(obj.get("content", ""))
+            else:
+                texts.extend(obj.get("sections", {}).values())
+            for text in texts:
+                for link in extract_wikilinks(text):
+                    if link.target_path:
+                        rel_no_ext = link.target_path.removesuffix(".md").casefold()
+                        if rel_no_ext not in valid_paths:
+                            unresolved.append((obj["key"], link.target_ref))
+                    elif link.target_stem.casefold() not in valid_stems:
+                        unresolved.append((obj["key"], link.target_ref))
+
+        self.assertEqual(unresolved, [], f"Unresolved fixture wikilinks: {unresolved}")
+
+    def test_lexical_and_context_graph_meet_regression_floors(self) -> None:
+        report = run_retrieval_eval()
+        categories = report["categories"]
+
+        # v0.3.0 baseline: per-section FTS5 AND misses queries whose terms span sections
+        # (e.g., Title + Summary), keeping lexical R@5 at 0.773 and MRR@5 at 0.818.
+        lexical = categories["lexical"]
+        self.assertGreaterEqual(lexical["recall_at_5"], 0.70, lexical)
+        self.assertGreaterEqual(lexical["mrr_at_5"], 0.75, lexical)
+
+        # v0.3.0 baseline: R@5=0.906, R@K=0.969, zero exclusions.
+        context_graph = categories["context_graph"]
+        self.assertGreaterEqual(context_graph["recall_at_5"], 0.85, context_graph)
+        self.assertGreaterEqual(context_graph["recall_at_k"], 0.90, context_graph)
+        self.assertEqual(context_graph["must_exclude_violations"], 0, context_graph)
+
+        # Diagnostic baseline for Milestone 6 semantic/hybrid retrieval (no high floor yet).
+        semantic = categories["semantic_paraphrase"]
+        for metric in ("recall_at_3", "recall_at_5", "recall_at_k", "hit_at_5", "mrr_at_5"):
+            value = semantic[metric]
+            self.assertIsInstance(value, float)
+            self.assertGreaterEqual(value, 0.0)
+            self.assertLessEqual(value, 1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

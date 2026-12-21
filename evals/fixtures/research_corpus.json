@@ -1,0 +1,530 @@
+{
+  "objects": [
+    {
+      "key": "paper_hipporag",
+      "type": "paper-card",
+      "relative_path": "library/papers/memory/hipporag-2024.md",
+      "title": "HippoRAG: Neurobiologically Inspired Long-Term Memory for Large Language Models",
+      "authors": ["Bernal Jimenez Gutierrez", "Yiheng Shu", "Yu Gu", "Michihiro Yasunaga", "Yu Su"],
+      "year": 2024,
+      "source": "arxiv",
+      "citekey": "gutierrez2024hipporag",
+      "status": "reviewed",
+      "tags": ["memory", "graph-rag"],
+      "sections": {
+        "summary": "Combines open information extraction with Personalized PageRank over a knowledge graph for multi-hop retrieval.",
+        "main_claims": "PPR bridges disconnected passages without iterative LLM query rewriting.",
+        "why_relevant": "Direct inspiration for ShardMind graph-ranked context assembly.",
+        "limitations": "Extraction quality depends on entity canonicalization.",
+        "related_links": "See [[graphrag-2024]] and [[note_ppr_design]]."
+      }
+    },
+    {
+      "key": "paper_graphrag",
+      "type": "paper-card",
+      "relative_path": "library/papers/memory/graphrag-2024.md",
+      "title": "From Local to Global: A Graph RAG Approach to Query-Focused Summarization",
+      "authors": ["Darren Edge", "Ha Trinh", "Newman Cheng"],
+      "year": 2024,
+      "source": "arxiv",
+      "citekey": "edge2024graphrag",
+      "status": "reviewed",
+      "tags": ["memory", "graph-rag"],
+      "sections": {
+        "summary": "Builds community summaries over entity graphs for global sensemaking questions across large corpora.",
+        "main_claims": "Hierarchical clustering improves thematic recall compared to flat vector search.",
+        "why_relevant": "Complementary baseline to Personalized PageRank ego-graph retrieval."
+      }
+    },
+    {
+      "key": "paper_memgpt",
+      "type": "paper-card",
+      "relative_path": "library/papers/memory/memgpt-2023.md",
+      "title": "MemGPT: Towards LLMs as Operating Systems",
+      "authors": ["Charles Packer", "Sarah Wooders", "Kevin Lin"],
+      "year": 2023,
+      "source": "arxiv",
+      "citekey": "packer2023memgpt",
+      "status": "reading",
+      "tags": ["memory", "agents"],
+      "sections": {
+        "summary": "Treats LLM context windows like virtual RAM with explicit paging between archival and working stores.",
+        "main_claims": "Self-directed memory edits extend effective multi-session coherence."
+      }
+    },
+    {
+      "key": "note_memory_a",
+      "type": "note",
+      "relative_path": "notes/projects/memory-seed-alpha.md",
+      "title": "Multi-Hop Retrieval Notes",
+      "tags": ["memory", "graph-rag"],
+      "content": "Comparing graphragprobe approaches for research vaults. Strong evidence favors [[hipporag-2024]] and [[memory-mid-alpha]]. Also tracked in [[reading-queue-moc]]."
+    },
+    {
+      "key": "note_memory_b",
+      "type": "note",
+      "relative_path": "notes/projects/memory-seed-beta.md",
+      "title": "Citation Graph Design",
+      "tags": ["memory", "graph-rag"],
+      "content": "Designing graphragprobe workflows for literature review. Revisit [[hipporag-2024]] and [[memory-mid-beta]] for cross-paper synthesis."
+    },
+    {
+      "key": "note_memory_mid_a",
+      "type": "note",
+      "relative_path": "notes/scratch/memory-mid-alpha.md",
+      "title": "Entity Resolution Sketch",
+      "tags": ["memory"],
+      "content": "Canonical stems avoid splitting graph mass across aliases. Connects directly to [[bridge-hybrid-fusion]]."
+    },
+    {
+      "key": "note_memory_mid_b",
+      "type": "note",
+      "relative_path": "notes/scratch/memory-mid-beta.md",
+      "title": "Bidirectional Edge Weights",
+      "tags": ["memory"],
+      "content": "Reverse weights prevent paper cards from becoming PageRank sinks. Connects to [[bridge-hybrid-fusion]]."
+    },
+    {
+      "key": "paper_bridge_fusion",
+      "type": "paper-card",
+      "relative_path": "library/papers/memory/bridge-hybrid-fusion.md",
+      "title": "Reciprocal Rank Fusion Outperforms Condorcet and Individual Rank Learning Methods",
+      "authors": ["Gordon Cormack", "Charles Clarke", "Stefan Buettcher"],
+      "year": 2009,
+      "source": "sigir",
+      "citekey": "cormack2009reciprocal",
+      "status": "reviewed",
+      "tags": ["retrieval", "ranking"],
+      "sections": {
+        "summary": "Simple inverse-rank combination merges heterogeneous rankers robustly without score calibration.",
+        "why_relevant": "Standard choice for fusing BM25 lexical hits with dense cosine similarity."
+      }
+    },
+    {
+      "key": "note_ppr_design",
+      "type": "note",
+      "relative_path": "notes/projects/note_ppr_design.md",
+      "title": "Personalized PageRank Tuning Notes",
+      "tags": ["memory", "ranking"],
+      "content": "Teleportation alpha=0.30 keeps relevance mass inside the local two-hop citation neighborhood."
+    },
+    {
+      "key": "paper_streamingllm",
+      "type": "paper-card",
+      "relative_path": "library/papers/compression/streamingllm-2023.md",
+      "title": "Efficient Streaming Language Models with Attention Sinks",
+      "authors": ["Guangxuan Xiao", "Yuandong Tian", "Beidi Chen"],
+      "year": 2023,
+      "source": "iclr",
+      "citekey": "xiao2023streaming",
+      "status": "reviewed",
+      "tags": ["kv-cache", "efficiency"],
+      "sections": {
+        "summary": "Retaining a handful of initial tokens alongside a sliding window stabilizes infinite-length generation.",
+        "main_claims": "Initial attention sink tokens absorb excess softmax probability mass."
+      }
+    },
+    {
+      "key": "paper_h2o",
+      "type": "paper-card",
+      "relative_path": "library/papers/compression/h2o-2023.md",
+      "title": "H2O: Heavy-Hitter Oracle for Efficient Generative Inference",
+      "authors": ["Zhenyu Zhang", "Ying Sheng", "Tianyi Zhou"],
+      "year": 2023,
+      "source": "neurips",
+      "citekey": "zhang2023heavy",
+      "status": "reviewed",
+      "tags": ["kv-cache", "efficiency"],
+      "sections": {
+        "summary": "Greedily evicts low-attention keys and values while keeping recent tokens and persistent heavy hitters.",
+        "limitations": "Cumulative attention score requires careful tracking across heads."
+      }
+    },
+    {
+      "key": "paper_snapvk",
+      "type": "paper-card",
+      "relative_path": "library/papers/compression/snapkv-2024.md",
+      "title": "SnapKV: LLM Knows What You Are Looking For Before Generation",
+      "authors": ["Yuhong Li", "Yingbing Huang", "Bowen Yang"],
+      "year": 2024,
+      "source": "neurips",
+      "citekey": "li2024snapkv",
+      "status": "queued",
+      "tags": ["kv-cache", "efficiency"],
+      "sections": {
+        "summary": "Clusters salient prompt positions during prefill using a short observation window per attention head."
+      }
+    },
+    {
+      "key": "note_kv_budget",
+      "type": "note",
+      "relative_path": "notes/projects/kv-budget-experiments.md",
+      "title": "KV-Cache Eviction Benchmark Notes",
+      "tags": ["kv-cache", "efficiency"],
+      "content": "Comparing [[h2o-2023]], [[streamingllm-2023]], and [[snapkv-2024]] at 32k context with strict eviction budgets."
+    },
+    {
+      "key": "note_prefill_latency",
+      "type": "note",
+      "relative_path": "notes/scratch/prefill-latency.md",
+      "title": "Prefill Bandwidth Notes",
+      "tags": ["efficiency"],
+      "content": "Observation-window pooling in [[snapkv-2024]] cuts decode RAM substantially without retraining."
+    },
+    {
+      "key": "paper_lets_verify",
+      "type": "paper-card",
+      "relative_path": "library/papers/reasoning/lets-verify-2023.md",
+      "title": "Let's Verify Step by Step",
+      "authors": ["Hunter Lightman", "Vineet Kosaraju", "Yura Burda"],
+      "year": 2023,
+      "source": "iclr",
+      "citekey": "lightman2023verify",
+      "status": "reviewed",
+      "tags": ["reasoning", "verifiers"],
+      "sections": {
+        "summary": "Step-level process supervision substantially outperforms outcome-only reward models on MATH.",
+        "main_claims": "Process reward models catch intermediate logical errors early."
+      }
+    },
+    {
+      "key": "paper_compute_optimal",
+      "type": "paper-card",
+      "relative_path": "library/papers/reasoning/scaling-test-time-2024.md",
+      "title": "Scaling LLM Test-Time Compute Optimally can be More Effective than Scaling Model Parameters",
+      "authors": ["Charlie Snell", "Jaehoon Lee", "Kelvin Xu", "Aviral Kumar"],
+      "year": 2024,
+      "source": "arxiv",
+      "citekey": "snell2024scaling",
+      "status": "reviewed",
+      "tags": ["reasoning", "test-time-compute"],
+      "sections": {
+        "summary": "Adaptive allocation between iterative revision and verifier-guided tree search yields large compute savings.",
+        "why_relevant": "Frames inference budget allocation as a difficulty-conditioned policy."
+      }
+    },
+    {
+      "key": "note_verifier_notes",
+      "type": "note",
+      "relative_path": "notes/projects/verifier-scaling.md",
+      "title": "Process Supervision vs Best-of-N",
+      "tags": ["reasoning", "verifiers"],
+      "content": "Synthesizing [[lets-verify-2023]] and [[scaling-test-time-2024]]: PRM ranking shines on hard problems."
+    },
+    {
+      "key": "paper_sae_monosemantic",
+      "type": "paper-card",
+      "relative_path": "library/papers/interp/monosemantic-sae-2023.md",
+      "title": "Towards Monosemanticity: Decomposing Language Models With Dictionary Learning",
+      "authors": ["Trenton Bricken", "Adly Templeton", "Joshua Batson"],
+      "year": 2023,
+      "source": "distill",
+      "citekey": "bricken2023monosemantic",
+      "status": "reviewed",
+      "tags": ["interp", "sae"],
+      "sections": {
+        "summary": "Sparse autoencoders extract human-interpretable features from polysemantic MLP neurons.",
+        "main_claims": "Overcomplete L1-regularized dictionaries disentangle superimposed representations."
+      }
+    },
+    {
+      "key": "paper_scaling_monosemantic",
+      "type": "paper-card",
+      "relative_path": "library/papers/interp/scaling-monosemantic-2024.md",
+      "title": "Scaling Monosemanticity: Extracting Interpretable Features from Claude 3 Sonnet",
+      "authors": ["Adly Templeton", "Tom Conerly", "Jonathan Marcus"],
+      "year": 2024,
+      "source": "anthropic",
+      "citekey": "templeton2024scaling",
+      "status": "reading",
+      "tags": ["interp", "sae"],
+      "sections": {
+        "summary": "Demonstrates causal feature steering and safety-relevant circuits with millions of SAE latents."
+      }
+    },
+    {
+      "key": "paper_topk_sae",
+      "type": "paper-card",
+      "relative_path": "library/papers/interp/topk-sae-2024.md",
+      "title": "Scaling and Evaluating Sparse Autoencoders",
+      "authors": ["Leo Gao", "Tom Dupre la Tour", "Henk Tillman"],
+      "year": 2024,
+      "source": "arxiv",
+      "citekey": "gao2024scaling",
+      "status": "unread",
+      "tags": ["interp", "sae"],
+      "sections": {
+        "summary": "TopK sparsity avoids L1 shrinkage and simplifies reconstruction-sparsity frontier comparisons."
+      }
+    },
+    {
+      "key": "note_sae_experiments",
+      "type": "note",
+      "relative_path": "notes/projects/sae-ablation-plan.md",
+      "title": "SAE Sparsity Ablations",
+      "tags": ["interp", "sae"],
+      "content": "Plan to compare [[monosemantic-sae-2023]], [[scaling-monosemantic-2024]], and [[topk-sae-2024]] on dead-latent rates."
+    },
+    {
+      "key": "note_moc_distractor",
+      "type": "note",
+      "relative_path": "notes/inbox/reading-queue-moc.md",
+      "title": "Reading Queue MOC",
+      "tags": ["meta"],
+      "content": "Bulk backlog list: [[hipporag-2024]] [[graphrag-2024]] [[memgpt-2023]] [[streamingllm-2023]] [[h2o-2023]] [[snapkv-2024]] [[lets-verify-2023]] [[scaling-test-time-2024]] [[monosemantic-sae-2023]] [[scaling-monosemantic-2024]] [[topk-sae-2024]] [[misc-leaf-1]] [[misc-leaf-2]]."
+    },
+    {
+      "key": "note_moc_leaf_1",
+      "type": "note",
+      "relative_path": "archive/2025/misc-leaf-1.md",
+      "title": "Old Admin Checklist",
+      "tags": ["meta"],
+      "content": "Unrelated lab booking checklist and travel receipts."
+    },
+    {
+      "key": "note_moc_leaf_2",
+      "type": "note",
+      "relative_path": "archive/2025/misc-leaf-2.md",
+      "title": "Old Laptop Setup",
+      "tags": ["meta"],
+      "content": "Shell dotfiles and terminal color palette backups."
+    }
+  ],
+  "cases": [
+    {
+      "id": "lex_hipporag_title",
+      "category": "lexical",
+      "tool": "search",
+      "query": "HippoRAG Personalized PageRank",
+      "top_k": 5,
+      "expected_keys": ["paper_hipporag"]
+    },
+    {
+      "id": "lex_citekey_exact",
+      "category": "lexical",
+      "tool": "search",
+      "query": "lightman2023verify",
+      "top_k": 5,
+      "expected_keys": ["paper_lets_verify"]
+    },
+    {
+      "id": "lex_author_search",
+      "category": "lexical",
+      "tool": "search",
+      "query": "Guangxuan Xiao",
+      "top_k": 5,
+      "expected_keys": ["paper_streamingllm"]
+    },
+    {
+      "id": "lex_attention_sinks",
+      "category": "lexical",
+      "tool": "search",
+      "query": "attention sinks sliding window",
+      "top_k": 5,
+      "expected_keys": ["paper_streamingllm"]
+    },
+    {
+      "id": "lex_heavy_hitter",
+      "category": "lexical",
+      "tool": "search",
+      "query": "heavy hitter eviction",
+      "top_k": 5,
+      "expected_keys": ["paper_h2o"]
+    },
+    {
+      "id": "lex_snapkv_prefill",
+      "category": "lexical",
+      "tool": "search",
+      "query": "observation window prefill",
+      "top_k": 5,
+      "expected_keys": ["paper_snapvk", "note_prefill_latency"]
+    },
+    {
+      "id": "lex_process_reward",
+      "category": "lexical",
+      "tool": "search",
+      "query": "process reward models MATH",
+      "top_k": 5,
+      "expected_keys": ["paper_lets_verify"]
+    },
+    {
+      "id": "lex_sae_topk",
+      "category": "lexical",
+      "tool": "search",
+      "query": "TopK sparsity shrinkage",
+      "top_k": 5,
+      "expected_keys": ["paper_topk_sae"]
+    },
+    {
+      "id": "lex_memgpt_virtual",
+      "category": "lexical",
+      "tool": "search",
+      "query": "virtual RAM paging archival",
+      "top_k": 5,
+      "expected_keys": ["paper_memgpt"]
+    },
+    {
+      "id": "lex_filtered_tag_and_type",
+      "category": "lexical",
+      "tool": "search",
+      "query": "feature",
+      "object_types": ["paper-card"],
+      "tags": ["sae"],
+      "top_k": 5,
+      "expected_keys": ["paper_sae_monosemantic", "paper_scaling_monosemantic"]
+    },
+    {
+      "id": "lex_rrf_title",
+      "category": "lexical",
+      "tool": "search",
+      "query": "Reciprocal Rank Fusion",
+      "top_k": 5,
+      "expected_keys": ["paper_bridge_fusion"]
+    },
+    {
+      "id": "ctx_multiseed_convergence",
+      "category": "context_graph",
+      "tool": "get_context",
+      "query": "graphragprobe",
+      "max_objects": 5,
+      "max_hops": 2,
+      "expected_keys": ["paper_hipporag"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_two_hop_bridge",
+      "category": "context_graph",
+      "tool": "get_context",
+      "query": "graphragprobe",
+      "max_objects": 8,
+      "max_hops": 2,
+      "expected_keys": ["paper_hipporag", "paper_bridge_fusion"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_paper_to_citing_notes",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["paper_lets_verify"],
+      "max_objects": 4,
+      "max_hops": 2,
+      "expected_keys": ["note_verifier_notes", "paper_compute_optimal"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_seed_filtered_papers_only",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["note_kv_budget"],
+      "object_types": ["paper-card"],
+      "max_objects": 5,
+      "max_hops": 1,
+      "expected_keys": ["paper_h2o", "paper_streamingllm", "paper_snapvk"],
+      "must_exclude_keys": ["note_prefill_latency", "note_moc_distractor"]
+    },
+    {
+      "id": "ctx_hub_damping_sae",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["note_sae_experiments"],
+      "max_objects": 5,
+      "max_hops": 2,
+      "expected_keys": ["paper_sae_monosemantic", "paper_scaling_monosemantic", "paper_topk_sae"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_hipporag_backlinks_and_ppr_note",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["paper_hipporag"],
+      "max_objects": 5,
+      "max_hops": 1,
+      "expected_keys": ["paper_graphrag", "note_ppr_design", "note_memory_a", "note_memory_b"],
+      "must_exclude_keys": ["note_moc_leaf_1"]
+    },
+    {
+      "id": "ctx_kv_prefill_backlink",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["paper_snapvk"],
+      "max_objects": 5,
+      "max_hops": 2,
+      "expected_keys": ["note_prefill_latency", "note_kv_budget"]
+    },
+    {
+      "id": "ctx_bridge_fusion_via_seeds",
+      "category": "context_graph",
+      "tool": "get_context",
+      "seed_keys": ["note_memory_a", "note_memory_b"],
+      "object_types": ["paper-card"],
+      "max_objects": 4,
+      "max_hops": 2,
+      "expected_keys": ["paper_hipporag", "paper_bridge_fusion"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "sem_shrink_decoder_memory",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "shrinking decoder memory footprint for long sequences",
+      "top_k": 5,
+      "expected_keys": ["paper_h2o", "paper_streamingllm", "paper_snapvk"]
+    },
+    {
+      "id": "sem_disentangle_superposed_activations",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "decomposing superposed neural activations into interpretable directions",
+      "top_k": 5,
+      "expected_keys": ["paper_sae_monosemantic", "paper_scaling_monosemantic"]
+    },
+    {
+      "id": "sem_spend_more_flops_inference",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "spending extra compute during inference instead of pretraining",
+      "top_k": 5,
+      "expected_keys": ["paper_compute_optimal"]
+    },
+    {
+      "id": "sem_combine_multiple_rankers",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "merging lexical and dense retrieval rankings without calibration",
+      "top_k": 5,
+      "expected_keys": ["paper_bridge_fusion"]
+    },
+    {
+      "id": "sem_persistent_agent_recall",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "autonomous assistant external knowledge persistence across chats",
+      "top_k": 5,
+      "expected_keys": ["paper_memgpt", "paper_hipporag"]
+    },
+    {
+      "id": "sem_detect_reasoning_mistakes",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "catching intermediate math derivation mistakes step grading",
+      "top_k": 5,
+      "expected_keys": ["paper_lets_verify"]
+    },
+    {
+      "id": "sem_avoid_dead_dictionary_units",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "preventing unused autoencoder neurons with hard top-k gating",
+      "top_k": 5,
+      "expected_keys": ["paper_topk_sae", "note_sae_experiments"]
+    },
+    {
+      "id": "sem_corpus_theme_summarization",
+      "category": "semantic_paraphrase",
+      "tool": "search",
+      "query": "high-level thematic synthesis across an entire document collection",
+      "top_k": 5,
+      "expected_keys": ["paper_graphrag"]
+    }
+  ]
+}
