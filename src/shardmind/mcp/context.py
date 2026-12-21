@@ -10,6 +10,7 @@ from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
 FORWARD_EDGE_WEIGHT = 1.0
 REVERSE_EDGE_WEIGHT = 0.7
 TELEPORT_ALPHA = 0.30
+PPR_HUB_DAMPING = 0.5
 PPR_MAX_ITERATIONS = 25
 PPR_CONVERGENCE_TOL = 1e-6
 CONTEXT_SEPARATOR = "\n\n---\n\n"
@@ -24,6 +25,8 @@ def personalized_pagerank(
     alpha: float = TELEPORT_ALPHA,
     forward_weight: float = FORWARD_EDGE_WEIGHT,
     reverse_weight: float = REVERSE_EDGE_WEIGHT,
+    hub_damping: float = PPR_HUB_DAMPING,
+    node_degrees: Mapping[str, int] | None = None,
     max_iterations: int = PPR_MAX_ITERATIONS,
     tol: float = PPR_CONVERGENCE_TOL,
 ) -> dict[str, float]:
@@ -82,6 +85,16 @@ def personalized_pagerank(
         scores = next_scores
         if diff < tol:
             break
+
+    if hub_damping > 0.0:
+        for node in node_list:
+            subgraph_degree = len(raw_outgoing[node])
+            external_degree = node_degrees.get(node, 0) if node_degrees is not None else 0
+            effective_degree = max(1, subgraph_degree, external_degree)
+            scores[node] = scores[node] / (effective_degree**hub_damping)
+        total = sum(scores.values())
+        if total > 0.0:
+            scores = {node: value / total for node, value in scores.items()}
 
     return scores
 

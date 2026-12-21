@@ -32,8 +32,30 @@ class PersonalizedPageRankTest(unittest.TestCase):
         edges = [("seed", "direct"), ("seed", "moc")]
         edges.extend(("moc", leaf) for leaf in moc_leaves)
         scores = personalized_pagerank(nodes, edges, {"seed": 1.0})
-        self.assertGreater(scores["direct"], scores["moc_leaf_0"])
+        self.assertGreater(scores["direct"], scores["moc"])
         self.assertGreater(scores["moc"], scores["moc_leaf_0"])
+        self.assertAlmostEqual(sum(scores.values()), 1.0, places=5)
+
+    def test_hub_damping_supports_external_degrees_and_zero_disable(self) -> None:
+        nodes = ["seed", "direct", "moc"]
+        edges = [("seed", "direct"), ("seed", "moc")]
+        damped = personalized_pagerank(
+            nodes,
+            edges,
+            {"seed": 1.0},
+            node_degrees={"direct": 1, "moc": 20},
+        )
+        self.assertGreater(damped["direct"], damped["moc"])
+        self.assertAlmostEqual(sum(damped.values()), 1.0, places=5)
+
+        undamped = personalized_pagerank(
+            nodes,
+            edges,
+            {"seed": 1.0},
+            hub_damping=0.0,
+            node_degrees={"direct": 1, "moc": 20},
+        )
+        self.assertAlmostEqual(undamped["direct"], undamped["moc"], places=12)
 
     def test_two_hop_bridge_outranks_noisy_two_hop_leaf(self) -> None:
         nodes = ["s1", "s2", "mid1", "mid2", "bridge", "leaf"]

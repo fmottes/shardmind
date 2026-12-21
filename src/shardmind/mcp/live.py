@@ -670,10 +670,16 @@ class LiveReconciler:
                         ego_nodes[cid]["path"] = live_path
                         ego_nodes[cid]["tags"] = list(live_record.tags)
 
+            node_degrees = {
+                doc_id: deg
+                for doc_id, node in ego_nodes.items()
+                if isinstance(deg := node.get("degree"), int)
+            }
             ppr_scores = personalized_pagerank(
                 list(ego_nodes.keys()),
                 directed_edges,
                 seed_weights,
+                node_degrees=node_degrees,
             )
         else:
             ego_nodes = {}

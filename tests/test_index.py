@@ -1545,3 +1545,32 @@ class IndexServiceTest(unittest.TestCase):
         self.assertNotIn(caller_order[2], nodes)
         self.assertEqual(hops, {caller_order[0]: 0, caller_order[1]: 0})
         self.assertEqual(edges, [])
+
+    def test_get_ego_graph_reports_full_vault_degree_for_frontier_and_capped_nodes(self) -> None:
+        for i in range(5):
+            self.runtime.vault.create_note(
+                title=f"Hub Leaf {i}",
+                content="leaf body",
+                relative_path=f"notes/inbox/deg-leaf-{i}.md",
+            )
+        hub_links = " ".join(f"[[deg-leaf-{i}]]" for i in range(5))
+        hub, _ = self.runtime.vault.create_note(
+            title="Degree Hub",
+            content=hub_links,
+            relative_path="notes/inbox/deg-hub.md",
+        )
+        seed, _ = self.runtime.vault.create_note(
+            title="Degree Seed",
+            content="Points to [[deg-hub]]",
+            relative_path="notes/inbox/deg-seed.md",
+        )
+
+        nodes_1hop, edges_1hop, _ = self.runtime.index.get_ego_graph([seed.id], max_hops=1)
+        self.assertEqual(set(nodes_1hop.keys()), {seed.id, hub.id})
+        self.assertEqual(edges_1hop, [(seed.id, hub.id)])
+        self.assertEqual(nodes_1hop[hub.id]["degree"], 6)
+        self.assertEqual(nodes_1hop[seed.id]["degree"], 1)
+
+        capped_nodes, _, _ = self.runtime.index.get_ego_graph([hub.id], max_hops=1, max_nodes=2)
+        self.assertEqual(len(capped_nodes), 2)
+        self.assertEqual(capped_nodes[hub.id]["degree"], 6)

@@ -42,10 +42,11 @@ class RetrievalEvalTest(unittest.TestCase):
         self.assertGreaterEqual(lexical["recall_at_5"], 0.95, lexical)
         self.assertGreaterEqual(lexical["mrr_at_5"], 0.95, lexical)
 
-        # v0.3.0 baseline: R@5=0.906, R@K=0.969, zero exclusions.
+        # Degree-normalized PPR hub damping scores R@5=0.938, R@K=1.000, MRR@5=0.438, zero excl.
         context_graph = categories["context_graph"]
-        self.assertGreaterEqual(context_graph["recall_at_5"], 0.85, context_graph)
-        self.assertGreaterEqual(context_graph["recall_at_k"], 0.90, context_graph)
+        self.assertGreaterEqual(context_graph["recall_at_5"], 0.90, context_graph)
+        self.assertGreaterEqual(context_graph["recall_at_k"], 0.95, context_graph)
+        self.assertGreaterEqual(context_graph["mrr_at_5"], 0.40, context_graph)
         self.assertEqual(context_graph["must_exclude_violations"], 0, context_graph)
 
         # Diagnostic baseline for Milestone 6 semantic/hybrid retrieval (no high floor yet).

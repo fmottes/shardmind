@@ -328,6 +328,151 @@ def live_incoming_sections_for_record(
     return sections
 
 
+def _fetch_frontier_edges(
+    connection: sqlite3.Connection,
+    frontier: Sequence[str],
+    doc_rows: dict[str, dict[str, object]],
+) -> tuple[list[tuple[str, str]], dict[str, sqlite3.Row | dict[str, object]]]:
+    """Fetch resolved outgoing and incoming edges incident to frontier nodes."""
+    frontier_set = set(frontier)
+    hop_edges: list[tuple[str, str]] = []
+    discovered_rows: dict[str, sqlite3.Row | dict[str, object]] = {}
+
+    # Outgoing batch from frontier
+    out_raw_links: list[sqlite3.Row] = []
+    for start in range(0, len(frontier), STEM_BATCH_SIZE):
+        batch = frontier[start : start + STEM_BATCH_SIZE]
+        placeholders = ", ".join(["?"] * len(batch))
+        out_raw_links.extend(
+            connection.execute(
+                f"""
+                SELECT source_id, target_stem, target_stem_fold, target_path
+                FROM links
+                WHERE source_id IN ({placeholders})
+                ORDER BY source_id ASC, rowid ASC
+                """,
+                batch,
+            ).fetchall()
+        )
+    out_folds: list[str] = []
+    seen_out_folds: set[str] = set()
+    for link_row in out_raw_links:
+        fold = str(link_row["target_stem_fold"])
+        if fold not in seen_out_folds:
+            seen_out_folds.add(fold)
+            out_folds.append(fold)
+    out_candidates_by_fold: dict[str, list[sqlite3.Row]] = {}
+    for start in range(0, len(out_folds), STEM_BATCH_SIZE):
+        batch = out_folds[start : start + STEM_BATCH_SIZE]
+        placeholders = ", ".join(["?"] * len(batch))
+        cand_rows = connection.execute(
+            f"""
+            SELECT
+                id, type, title, path, stem, stem_fold, tags, updated_at, mtime_ns, size
+            FROM documents
+            WHERE stem_fold IN ({placeholders})
+            """,
+            batch,
+        ).fetchall()
+        for cand in cand_rows:
+            out_candidates_by_fold.setdefault(str(cand["stem_fold"]), []).append(cand)
+    for link_row in out_raw_links:
+        source_id = str(link_row["source_id"])
+        resolved = resolve_target_document(
+            str(link_row["target_stem"]),
+            str(link_row["target_path"]),
+            out_candidates_by_fold.get(str(link_row["target_stem_fold"]), ()),
+        )
+        if resolved is None:
+            continue
+        target_id = str(resolved["id"])
+        if target_id == source_id:
+            continue
+        hop_edges.append((source_id, target_id))
+        if target_id not in discovered_rows:
+            discovered_rows[target_id] = resolved
+
+    # Incoming batch into frontier
+    frontier_folds: list[str] = []
+    seen_frontier_folds: set[str] = set()
+    for doc_id in frontier:
+        fold = str(doc_rows[doc_id]["stem_fold"])
+        if fold not in seen_frontier_folds:
+            seen_frontier_folds.add(fold)
+            frontier_folds.append(fold)
+    same_stem_by_fold: dict[str, list[sqlite3.Row]] = {}
+    for start in range(0, len(frontier_folds), STEM_BATCH_SIZE):
+        batch = frontier_folds[start : start + STEM_BATCH_SIZE]
+        placeholders = ", ".join(["?"] * len(batch))
+        sib_rows = connection.execute(
+            f"""
+            SELECT id, path, stem, stem_fold
+            FROM documents
+            WHERE stem_fold IN ({placeholders})
+            """,
+            batch,
+        ).fetchall()
+        for sib in sib_rows:
+            same_stem_by_fold.setdefault(str(sib["stem_fold"]), []).append(sib)
+    in_raw_links: list[sqlite3.Row] = []
+    for start in range(0, len(frontier_folds), STEM_BATCH_SIZE):
+        batch = frontier_folds[start : start + STEM_BATCH_SIZE]
+        placeholders = ", ".join(["?"] * len(batch))
+        in_raw_links.extend(
+            connection.execute(
+                f"""
+                SELECT
+                    l.source_id,
+                    l.target_stem,
+                    l.target_stem_fold,
+                    l.target_path,
+                    d.type,
+                    d.title,
+                    d.path,
+                    d.stem,
+                    d.stem_fold,
+                    d.tags,
+                    d.updated_at,
+                    d.mtime_ns,
+                    d.size
+                FROM links l
+                JOIN documents d ON d.id = l.source_id
+                WHERE l.target_stem_fold IN ({placeholders})
+                ORDER BY d.updated_at DESC, l.source_id ASC, l.rowid ASC
+                """,
+                batch,
+            ).fetchall()
+        )
+    for link_row in in_raw_links:
+        resolved = resolve_target_document(
+            str(link_row["target_stem"]),
+            str(link_row["target_path"]),
+            same_stem_by_fold.get(str(link_row["target_stem_fold"]), ()),
+        )
+        if resolved is None:
+            continue
+        target_id = str(resolved["id"])
+        source_id = str(link_row["source_id"])
+        if target_id not in frontier_set or source_id == target_id:
+            continue
+        hop_edges.append((source_id, target_id))
+        if source_id not in discovered_rows:
+            discovered_rows[source_id] = {
+                "id": source_id,
+                "type": str(link_row["type"]),
+                "title": str(link_row["title"]),
+                "path": str(link_row["path"]),
+                "stem": str(link_row["stem"]),
+                "stem_fold": str(link_row["stem_fold"]),
+                "tags": str(link_row["tags"]),
+                "updated_at": str(link_row["updated_at"]),
+                "mtime_ns": int(link_row["mtime_ns"]),
+                "size": int(link_row["size"]),
+            }
+
+    return hop_edges, discovered_rows
+
+
 def get_ego_graph(
     connection: sqlite3.Connection,
     seed_ids: Sequence[str],
@@ -348,6 +493,7 @@ def get_ego_graph(
     nodes_by_id: dict[str, dict[str, object]] = {}
     doc_rows: dict[str, dict[str, object]] = {}
     hops_by_id: dict[str, int] = {}
+    neighbors_by_id: dict[str, set[str]] = {}
     frontier: list[str] = []
 
     def _row_to_node(row: sqlite3.Row | dict[str, object]) -> dict[str, object]:
@@ -391,154 +537,23 @@ def get_ego_graph(
             nodes_by_id[doc_id] = _row_to_node(row)
             doc_rows[doc_id] = _row_to_doc(row)
             hops_by_id[doc_id] = 0
+            neighbors_by_id[doc_id] = set()
             frontier.append(doc_id)
 
     if not frontier:
         return ({}, [], {})
 
     edge_set: set[tuple[str, str]] = set()
+    queried_ids: set[str] = set()
 
     for hop in range(1, max(0, max_hops) + 1):
         if not frontier:
             break
-        frontier_set = set(frontier)
-        hop_edges: list[tuple[str, str]] = []
-        discovered_rows: dict[str, sqlite3.Row | dict[str, object]] = {}
-
-        # Outgoing batch from frontier
-        out_raw_links: list[sqlite3.Row] = []
-        for start in range(0, len(frontier), STEM_BATCH_SIZE):
-            batch = frontier[start : start + STEM_BATCH_SIZE]
-            placeholders = ", ".join(["?"] * len(batch))
-            out_raw_links.extend(
-                connection.execute(
-                    f"""
-                    SELECT source_id, target_stem, target_stem_fold, target_path
-                    FROM links
-                    WHERE source_id IN ({placeholders})
-                    ORDER BY source_id ASC, rowid ASC
-                    """,
-                    batch,
-                ).fetchall()
-            )
-        out_folds: list[str] = []
-        seen_out_folds: set[str] = set()
-        for link_row in out_raw_links:
-            fold = str(link_row["target_stem_fold"])
-            if fold not in seen_out_folds:
-                seen_out_folds.add(fold)
-                out_folds.append(fold)
-        out_candidates_by_fold: dict[str, list[sqlite3.Row]] = {}
-        for start in range(0, len(out_folds), STEM_BATCH_SIZE):
-            batch = out_folds[start : start + STEM_BATCH_SIZE]
-            placeholders = ", ".join(["?"] * len(batch))
-            cand_rows = connection.execute(
-                f"""
-                SELECT
-                    id, type, title, path, stem, stem_fold, tags, updated_at, mtime_ns, size
-                FROM documents
-                WHERE stem_fold IN ({placeholders})
-                """,
-                batch,
-            ).fetchall()
-            for cand in cand_rows:
-                out_candidates_by_fold.setdefault(str(cand["stem_fold"]), []).append(cand)
-        for link_row in out_raw_links:
-            source_id = str(link_row["source_id"])
-            resolved = resolve_target_document(
-                str(link_row["target_stem"]),
-                str(link_row["target_path"]),
-                out_candidates_by_fold.get(str(link_row["target_stem_fold"]), ()),
-            )
-            if resolved is None:
-                continue
-            target_id = str(resolved["id"])
-            if target_id == source_id:
-                continue
-            hop_edges.append((source_id, target_id))
-            if target_id not in nodes_by_id and target_id not in discovered_rows:
-                discovered_rows[target_id] = resolved
-
-        # Incoming batch into frontier
-        frontier_folds: list[str] = []
-        seen_frontier_folds: set[str] = set()
-        for doc_id in frontier:
-            fold = str(doc_rows[doc_id]["stem_fold"])
-            if fold not in seen_frontier_folds:
-                seen_frontier_folds.add(fold)
-                frontier_folds.append(fold)
-        same_stem_by_fold: dict[str, list[sqlite3.Row]] = {}
-        for start in range(0, len(frontier_folds), STEM_BATCH_SIZE):
-            batch = frontier_folds[start : start + STEM_BATCH_SIZE]
-            placeholders = ", ".join(["?"] * len(batch))
-            sib_rows = connection.execute(
-                f"""
-                SELECT id, path, stem, stem_fold
-                FROM documents
-                WHERE stem_fold IN ({placeholders})
-                """,
-                batch,
-            ).fetchall()
-            for sib in sib_rows:
-                same_stem_by_fold.setdefault(str(sib["stem_fold"]), []).append(sib)
-        in_raw_links: list[sqlite3.Row] = []
-        for start in range(0, len(frontier_folds), STEM_BATCH_SIZE):
-            batch = frontier_folds[start : start + STEM_BATCH_SIZE]
-            placeholders = ", ".join(["?"] * len(batch))
-            in_raw_links.extend(
-                connection.execute(
-                    f"""
-                    SELECT
-                        l.source_id,
-                        l.target_stem,
-                        l.target_stem_fold,
-                        l.target_path,
-                        d.type,
-                        d.title,
-                        d.path,
-                        d.stem,
-                        d.stem_fold,
-                        d.tags,
-                        d.updated_at,
-                        d.mtime_ns,
-                        d.size
-                    FROM links l
-                    JOIN documents d ON d.id = l.source_id
-                    WHERE l.target_stem_fold IN ({placeholders})
-                    ORDER BY d.updated_at DESC, l.source_id ASC, l.rowid ASC
-                    """,
-                    batch,
-                ).fetchall()
-            )
-        for link_row in in_raw_links:
-            resolved = resolve_target_document(
-                str(link_row["target_stem"]),
-                str(link_row["target_path"]),
-                same_stem_by_fold.get(str(link_row["target_stem_fold"]), ()),
-            )
-            if resolved is None:
-                continue
-            target_id = str(resolved["id"])
-            source_id = str(link_row["source_id"])
-            if target_id not in frontier_set or source_id == target_id:
-                continue
-            hop_edges.append((source_id, target_id))
-            if source_id not in nodes_by_id and source_id not in discovered_rows:
-                discovered_rows[source_id] = {
-                    "id": source_id,
-                    "type": str(link_row["type"]),
-                    "title": str(link_row["title"]),
-                    "path": str(link_row["path"]),
-                    "stem": str(link_row["stem"]),
-                    "stem_fold": str(link_row["stem_fold"]),
-                    "tags": str(link_row["tags"]),
-                    "updated_at": str(link_row["updated_at"]),
-                    "mtime_ns": int(link_row["mtime_ns"]),
-                    "size": int(link_row["size"]),
-                }
+        hop_edges, discovered_rows = _fetch_frontier_edges(connection, frontier, doc_rows)
+        queried_ids.update(frontier)
 
         # Deterministic admission up to max_nodes: updated_at DESC, id ASC
-        new_ids = sorted(discovered_rows.keys())
+        new_ids = sorted(doc_id for doc_id in discovered_rows if doc_id not in nodes_by_id)
         new_ids.sort(key=lambda nid: str(discovered_rows[nid]["updated_at"]), reverse=True)
         next_frontier: list[str] = []
         for doc_id in new_ids:
@@ -548,12 +563,29 @@ def get_ego_graph(
             nodes_by_id[doc_id] = _row_to_node(row)
             doc_rows[doc_id] = _row_to_doc(row)
             hops_by_id[doc_id] = hop
+            neighbors_by_id[doc_id] = set()
             next_frontier.append(doc_id)
 
         for source_id, target_id in hop_edges:
+            if source_id in neighbors_by_id:
+                neighbors_by_id[source_id].add(target_id)
+            if target_id in neighbors_by_id:
+                neighbors_by_id[target_id].add(source_id)
             if source_id in nodes_by_id and target_id in nodes_by_id:
                 edge_set.add((source_id, target_id))
 
         frontier = next_frontier
+
+    unqueried = [doc_id for doc_id in nodes_by_id if doc_id not in queried_ids]
+    if unqueried:
+        extra_edges, _ = _fetch_frontier_edges(connection, unqueried, doc_rows)
+        for source_id, target_id in extra_edges:
+            if source_id in neighbors_by_id:
+                neighbors_by_id[source_id].add(target_id)
+            if target_id in neighbors_by_id:
+                neighbors_by_id[target_id].add(source_id)
+
+    for doc_id in nodes_by_id:
+        nodes_by_id[doc_id]["degree"] = len(neighbors_by_id[doc_id])
 
     return (nodes_by_id, sorted(edge_set), hops_by_id)
