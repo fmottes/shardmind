@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sqlite3
+from collections import OrderedDict
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 
+from shardmind.embeddings.base import EmbeddingProvider
 from shardmind.index.graph import (
     fold_text,
     links_for_object,
@@ -27,6 +29,16 @@ from shardmind.index.graph import (
 )
 from shardmind.index.schema import SCHEMA_VERSION, initialize_schema
 from shardmind.index.search import encode_tags, path_scope_clause, search_documents
+from shardmind.index.vectors import (
+    EmbeddingChunkSpec,
+    EmbeddingSyncReport,
+    build_embedding_chunks,
+    prune_stale_embeddings,
+    sync_document_embeddings,
+)
+from shardmind.index.vectors import (
+    backfill_embeddings as _backfill_embeddings,
+)
 from shardmind.models import Note, ObjectRecord, PaperCard, SearchResult
 from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
 from shardmind.vault.ids import slugify
@@ -35,9 +47,18 @@ __all__ = ["SCHEMA_VERSION", "IndexService"]
 
 
 class IndexService:
-    def __init__(self, sqlite_path: Path):
+    def __init__(
+        self,
+        sqlite_path: Path,
+        *,
+        embedding_provider: EmbeddingProvider | None = None,
+        min_semantic_score: float | None = None,
+    ):
         self.sqlite_path = sqlite_path
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+        self.embedding_provider = embedding_provider
+        self.min_semantic_score = min_semantic_score
+        self._query_vector_cache: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
         self.needs_rebuild: bool = False
         self.connection: sqlite3.Connection | None = self._connect()
         self._initialize()
@@ -51,6 +72,9 @@ class IndexService:
         return connection
 
     def close(self) -> None:
+        self._query_vector_cache.clear()
+        if self.embedding_provider is not None:
+            self.embedding_provider.close()
         if self.connection is None:
             return
         self.connection.close()
@@ -66,8 +90,9 @@ class IndexService:
         *,
         mtime_ns: int = 0,
         size: int = 0,
+        embed: bool = True,
     ) -> None:
-        self.reindex_object(note, path, mtime_ns=mtime_ns, size=size)
+        self.reindex_object(note, path, mtime_ns=mtime_ns, size=size, embed=embed)
 
     def reindex_object(
         self,
@@ -76,11 +101,13 @@ class IndexService:
         *,
         mtime_ns: int = 0,
         size: int = 0,
+        embed: bool = True,
     ) -> None:
         tags = list(record.tags)
         chunks = self._chunks_for_object(record)
         links = links_for_object(record)
         metadata = self._document_metadata(record)
+        embedding_specs = build_embedding_chunks(record.title, record.type, chunks)
         connection = self._require_connection()
         with connection:
             self._upsert_object(
@@ -93,11 +120,22 @@ class IndexService:
                 links=links,
                 mtime_ns=mtime_ns,
                 size=size,
+                preserve_embeddings=True,
+                embedding_specs=embedding_specs,
+            )
+        if embed and self.embedding_provider is not None:
+            sync_document_embeddings(
+                connection,
+                self.embedding_provider,
+                record.id,
+                embedding_specs,
             )
 
     def rebuild(
         self,
         records: Sequence[tuple[ObjectRecord, str] | tuple[ObjectRecord, str, int, int]],
+        *,
+        embed: bool = True,
     ) -> list[str]:
         connection = self._require_connection()
         seen_ids: set[str] = set()
@@ -138,7 +176,12 @@ class IndexService:
                     clear_existing=False,
                 )
         self.needs_rebuild = False
+        if embed and self.embedding_provider is not None:
+            self.backfill_embeddings()
         return skipped_duplicate_paths
+
+    def backfill_embeddings(self) -> EmbeddingSyncReport:
+        return _backfill_embeddings(self._require_connection(), self.embedding_provider)
 
     def remove_object(self, document_id: str) -> None:
         connection = self._require_connection()
@@ -477,10 +520,17 @@ class IndexService:
             max_nodes=max_nodes,
         )
 
-    def _delete_object_rows(self, connection: sqlite3.Connection, document_id: str) -> None:
+    def _delete_object_rows(
+        self,
+        connection: sqlite3.Connection,
+        document_id: str,
+        *,
+        preserve_embeddings: bool = False,
+    ) -> None:
         connection.execute("DELETE FROM chunks WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM tags WHERE document_id = ?", (document_id,))
-        connection.execute("DELETE FROM embeddings WHERE document_id = ?", (document_id,))
+        if not preserve_embeddings:
+            connection.execute("DELETE FROM embeddings WHERE document_id = ?", (document_id,))
         connection.execute("DELETE FROM links WHERE source_id = ?", (document_id,))
 
     def _upsert_object(
@@ -496,9 +546,22 @@ class IndexService:
         mtime_ns: int = 0,
         size: int = 0,
         clear_existing: bool = True,
+        preserve_embeddings: bool = False,
+        embedding_specs: Sequence[EmbeddingChunkSpec] | None = None,
     ) -> None:
         if clear_existing:
-            self._delete_object_rows(connection, record.id)
+            self._delete_object_rows(
+                connection,
+                record.id,
+                preserve_embeddings=preserve_embeddings,
+            )
+            if preserve_embeddings:
+                specs = (
+                    embedding_specs
+                    if embedding_specs is not None
+                    else build_embedding_chunks(record.title, record.type, chunks)
+                )
+                prune_stale_embeddings(connection, record.id, specs)
         stem = PurePosixPath(path).stem
         stem_fold = fold_text(stem)
         connection.execute(

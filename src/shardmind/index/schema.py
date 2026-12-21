@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 
 def _quote_identifier(name: str) -> str:
@@ -115,13 +115,23 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     CREATE TABLE IF NOT EXISTS embeddings (
         document_id TEXT NOT NULL,
         section_name TEXT NOT NULL,
-        vector BLOB,
+        chunk_index INTEGER NOT NULL,
+        model_id TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        content_hash TEXT NOT NULL,
+        chunk_text TEXT NOT NULL DEFAULT '',
+        vector BLOB NOT NULL,
+        PRIMARY KEY (document_id, section_name, chunk_index, model_id),
         FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
     )
     """,
     """
     CREATE INDEX IF NOT EXISTS embeddings_document_id_idx
     ON embeddings(document_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS embeddings_model_dims_doc_idx
+    ON embeddings(model_id, dims, document_id)
     """,
     """
     CREATE TABLE IF NOT EXISTS links (

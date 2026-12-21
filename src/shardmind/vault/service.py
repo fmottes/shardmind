@@ -712,8 +712,15 @@ class VaultService:
             else:
                 added += 1
                 existing_ids.add(record.id)
-            self.index.reindex_object(record, rel_path, mtime_ns=mtime_ns, size=size)
+            self.index.reindex_object(
+                record,
+                rel_path,
+                mtime_ns=mtime_ns,
+                size=size,
+                embed=False,
+            )
 
+        embed_report = self.index.backfill_embeddings()
         return {
             "added": added,
             "updated": updated,
@@ -721,6 +728,7 @@ class VaultService:
             "unchanged": unchanged,
             "skipped_paths": skipped_paths,
             "skipped_count": len(skipped_paths),
+            **embed_report.to_dict(),
         }
 
     def log_write(

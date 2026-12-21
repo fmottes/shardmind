@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from shardmind.config import Settings
+from shardmind.embeddings import create_embedding_provider
 from shardmind.index.service import IndexService
 from shardmind.mcp.tools import KnowledgeTools
 from shardmind.schemas import SchemaStore
@@ -26,7 +27,12 @@ class Runtime:
 def build_runtime() -> Runtime:
     settings = Settings.load()
     schema_store = SchemaStore(settings.shared_path)
-    index = IndexService(settings.sqlite_path)
+    embedding_provider = create_embedding_provider(settings)
+    index = IndexService(
+        settings.sqlite_path,
+        embedding_provider=embedding_provider,
+        min_semantic_score=settings.min_semantic_score,
+    )
     vault = VaultService(
         settings.vault_path,
         schema_store,
@@ -35,7 +41,7 @@ def build_runtime() -> Runtime:
     )
     if index.needs_rebuild:
         records, _ = vault.list_indexable_objects_with_stats()
-        index.rebuild(records)
+        index.rebuild(records, embed=False)
     tools = KnowledgeTools(vault=vault, index=index)
     return Runtime(
         settings=settings,

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
-from shardmind.index.service import IndexService
+from shardmind.index.service import SCHEMA_VERSION, IndexService
 from shardmind.vault.ids import short_id
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -554,7 +554,7 @@ class IndexServiceTest(unittest.TestCase):
         try:
             self.assertIsNotNone(migrated.connection)
             version = migrated.connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 3)
+            self.assertEqual(version, SCHEMA_VERSION)
             self.assertTrue(migrated.needs_rebuild)
         finally:
             migrated.close()
@@ -631,7 +631,7 @@ class IndexServiceTest(unittest.TestCase):
         try:
             self.assertIsNotNone(migrated.connection)
             version = migrated.connection.execute("PRAGMA user_version").fetchone()[0]
-            self.assertEqual(version, 3)
+            self.assertEqual(version, SCHEMA_VERSION)
             self.assertEqual(migrated.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertTrue(migrated.needs_rebuild)
             leftover = migrated.connection.execute(
@@ -682,7 +682,9 @@ class IndexServiceTest(unittest.TestCase):
         migrated = IndexService(legacy_db)
         try:
             self.assertIsNotNone(migrated.connection)
-            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
             self.assertEqual(migrated.connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
             self.assertTrue(migrated.needs_rebuild)
             leftovers = migrated.connection.execute(
@@ -941,7 +943,9 @@ class IndexServiceTest(unittest.TestCase):
         migrated = IndexService(legacy_v2_db)
         try:
             self.assertIsNotNone(migrated.connection)
-            self.assertEqual(migrated.connection.execute("PRAGMA user_version").fetchone()[0], 3)
+            self.assertEqual(
+                migrated.connection.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION
+            )
             self.assertTrue(migrated.needs_rebuild)
             table = migrated.connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='links'"

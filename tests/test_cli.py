@@ -127,13 +127,30 @@ class CLITest(unittest.TestCase):
         summary = json.loads(out.getvalue())
         self.assertEqual(
             set(summary.keys()),
-            {"added", "updated", "removed", "unchanged", "skipped_paths", "skipped_count"},
+            {
+                "added",
+                "updated",
+                "removed",
+                "unchanged",
+                "skipped_paths",
+                "skipped_count",
+                "embedding_backend",
+                "embedding_model",
+                "embedded_documents",
+                "embedded_chunks",
+                "embedding_errors",
+            },
         )
         self.assertEqual(summary["added"], 0)
         self.assertEqual(summary["updated"], 0)
         self.assertEqual(summary["removed"], 0)
         self.assertEqual(summary["unchanged"], 1)
         self.assertEqual(summary["skipped_count"], 0)
+        self.assertEqual(summary["embedding_backend"], "none")
+        self.assertEqual(summary["embedding_model"], "")
+        self.assertEqual(summary["embedded_documents"], 0)
+        self.assertEqual(summary["embedded_chunks"], 0)
+        self.assertEqual(summary["embedding_errors"], 0)
 
     def test_reindex_all_reports_duplicate_citekey_skipped_file(self) -> None:
         out_create = io.StringIO()

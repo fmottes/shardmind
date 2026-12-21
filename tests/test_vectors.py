@@ -1,0 +1,419 @@
+from __future__ import annotations
+
+import builtins
+import sqlite3
+import tempfile
+import unittest
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+from shardmind.bootstrap import build_runtime
+from shardmind.embeddings import EmbeddingError, HashEmbeddingProvider
+from shardmind.index.schema import SCHEMA_VERSION
+from shardmind.index.service import IndexService
+from shardmind.index.vectors import (
+    backfill_embeddings,
+    build_embedding_chunks,
+    search_vectors,
+    split_section_text,
+)
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+class _TrackingProvider:
+    def __init__(
+        self,
+        *,
+        model_id: str = "track-v1",
+        dimensions: int = 128,
+        fail_next: bool = False,
+    ) -> None:
+        self._inner = HashEmbeddingProvider(dimensions=dimensions, model_id=model_id)
+        self.doc_batches: list[list[str]] = []
+        self.query_calls: list[str] = []
+        self.fail_next = fail_next
+
+    @property
+    def backend_name(self) -> str:
+        return "track"
+
+    @property
+    def model_id(self) -> str:
+        return self._inner.model_id
+
+    @property
+    def dimensions(self) -> int | None:
+        return self._inner.dimensions
+
+    def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+        batch = list(texts)
+        self.doc_batches.append(batch)
+        if self.fail_next:
+            raise EmbeddingError("backend offline")
+        return self._inner.embed_documents(batch)
+
+    def embed_query(self, text: str) -> list[float]:
+        self.query_calls.append(text)
+        if self.fail_next:
+            raise EmbeddingError("backend offline")
+        return self._inner.embed_query(text)
+
+    def close(self) -> None:
+        self._inner.close()
+
+
+class ChunkingAndSchemaV4Test(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+        self.env = patch.dict(
+            "os.environ",
+            {
+                "SHARDMIND_VAULT_PATH": str(self.root / "vault"),
+                "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "shardmind.sqlite3"),
+                "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+                "SHARDMIND_EMBEDDING_BACKEND": "none",
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_split_section_text_windowing_and_boundaries(self) -> None:
+        short = "Single short paragraph."
+        self.assertEqual(split_section_text(short, max_chars=100), [short])
+
+        long_text = " ".join(f"sentence{i} has content." for i in range(40))
+        windows = split_section_text(long_text, max_chars=150, overlap=30, max_chunks=5)
+        self.assertGreater(len(windows), 1)
+        self.assertLessEqual(len(windows), 5)
+        self.assertTrue(all(len(w) <= 150 for w in windows))
+        # Verify overlap preserves boundary tokens
+        tail_words = set(windows[0].split()[-3:])
+        head_words = set(windows[1].split()[:8])
+        self.assertTrue(tail_words & head_words)
+
+    def test_build_embedding_chunks_filters_sections_and_title_fallback(self) -> None:
+        paper_chunks = [
+            ("Title", "Attention Is All You Need"),
+            ("Citekey", "vaswani2017attention"),
+            ("Authors", "Ashish Vaswani"),
+            ("Year", "2017"),
+            ("URL", "https://example.com/paper"),
+            ("Related links", "[[other-paper]]"),
+            ("Summary", "Replaces recurrence with self-attention."),
+            ("Main claims", "Achieves strong BLEU with parallel training."),
+        ]
+        specs = build_embedding_chunks("Attention Is All You Need", "paper-card", paper_chunks)
+        self.assertEqual([s.section_name for s in specs], ["Summary", "Main claims"])
+        self.assertTrue(specs[0].embed_text.startswith("Attention Is All You Need\nSummary: "))
+
+        unread_specs = build_embedding_chunks(
+            "Unread Stub Paper",
+            "paper-card",
+            [("Title", "Unread Stub Paper"), ("URL", "https://example.com")],
+        )
+        self.assertEqual(len(unread_specs), 1)
+        self.assertEqual(unread_specs[0].section_name, "Title")
+        self.assertEqual(unread_specs[0].embed_text, "Unread Stub Paper")
+
+    def test_schema_v4_indexes_and_v3_to_v4_migration_skips_startup_embed(self) -> None:
+        # Build a v3 SQLite DB with one row.
+        legacy_db = self.root / "var" / "legacy-v3.sqlite3"
+        legacy_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript(
+            """
+            CREATE TABLE documents (
+                id TEXT PRIMARY KEY, type TEXT NOT NULL, title TEXT NOT NULL,
+                path TEXT NOT NULL, tags TEXT NOT NULL, updated_at TEXT NOT NULL,
+                normalized_title TEXT NOT NULL DEFAULT '', url TEXT NOT NULL DEFAULT '',
+                citekey TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT '',
+                year INTEGER, mtime_ns INTEGER NOT NULL DEFAULT 0, size INTEGER NOT NULL DEFAULT 0,
+                stem TEXT NOT NULL DEFAULT '', stem_fold TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE embeddings (
+                document_id TEXT NOT NULL,
+                section_name TEXT NOT NULL,
+                vector BLOB,
+                FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
+            );
+            INSERT INTO documents(id, type, title, path, tags, updated_at)
+            VALUES ('old-v3', 'note', 'Old v3', 'notes/inbox/old.md', '', '2026-01-01T00:00:00Z');
+            PRAGMA user_version = 3;
+            """
+        )
+        conn.close()
+
+        # Seed a real note in the vault using a separate runtime.
+        seed_rt = build_runtime()
+        try:
+            note, _ = seed_rt.vault.create_note(title="Migrated", content="hello semantic world")
+        finally:
+            seed_rt.close()
+
+        fake_provider = _TrackingProvider()
+        with (
+            patch.dict("os.environ", {"SHARDMIND_SQLITE_PATH": str(legacy_db)}, clear=False),
+            patch("shardmind.bootstrap.create_embedding_provider", return_value=fake_provider),
+        ):
+            migrated_rt = build_runtime()
+            try:
+                self.assertIsNotNone(migrated_rt.index.connection)
+                self.assertEqual(
+                    migrated_rt.index.connection.execute("PRAGMA user_version").fetchone()[0],
+                    SCHEMA_VERSION,
+                )
+                self.assertFalse(migrated_rt.index.needs_rebuild)
+                self.assertIsNotNone(migrated_rt.index.get_path(note.id))
+                # Startup migration must NOT invoke the embedding provider.
+                self.assertEqual(fake_provider.doc_batches, [])
+                index_names = {
+                    row[0]
+                    for row in migrated_rt.index.connection.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'index'"
+                    ).fetchall()
+                }
+                self.assertIn("embeddings_document_id_idx", index_names)
+                self.assertIn("embeddings_model_dims_doc_idx", index_names)
+
+                plan = " ".join(
+                    str(row[3])
+                    for row in migrated_rt.index.connection.execute(
+                        "EXPLAIN QUERY PLAN SELECT document_id FROM embeddings "
+                        "WHERE model_id = ? AND dims = ?",
+                        ("track-v1", 128),
+                    ).fetchall()
+                )
+                self.assertIn("embeddings_model_dims_doc_idx", plan)
+
+                # Explicit sync_index backfills embeddings for the migrated vault.
+                report = migrated_rt.vault.sync_index()
+                self.assertEqual(report["embedded_documents"], 1)
+                self.assertEqual(report["embedded_chunks"], 1)
+                self.assertEqual(report["embedding_errors"], 0)
+            finally:
+                migrated_rt.close()
+
+
+class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.root = Path(self.tempdir.name)
+        self.provider = _TrackingProvider(model_id="model-a", dimensions=128)
+        self.env = patch.dict(
+            "os.environ",
+            {
+                "SHARDMIND_VAULT_PATH": str(self.root / "vault"),
+                "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "shardmind.sqlite3"),
+                "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+            },
+            clear=False,
+        )
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.provider_patch = patch(
+            "shardmind.bootstrap.create_embedding_provider",
+            return_value=self.provider,
+        )
+        self.provider_patch.start()
+        self.addCleanup(self.provider_patch.stop)
+        self.runtime = build_runtime()
+        self.addCleanup(self.runtime.close)
+
+    def test_metadata_edits_and_moves_skip_reembedding_and_section_edits_diff(self) -> None:
+        card, _ = self.runtime.vault.create_paper_card(
+            title="Graph Retrieval Paper",
+            tags=["graph"],
+            status="unread",
+            sections={
+                "summary": "Personalized PageRank over citations.",
+                "main_claims": "Improves multi-hop recall substantially.",
+            },
+        )
+        # Initial create embedded 2 semantic sections.
+        self.assertEqual(len(self.provider.doc_batches), 1)
+        self.assertEqual(len(self.provider.doc_batches[0]), 2)
+        self.provider.doc_batches.clear()
+
+        # Tag-only and status-only edits trigger ZERO re-embeddings.
+        self.runtime.vault.update_paper_card_with_report(
+            card.id,
+            metadata={"status": "reviewed"},
+            add_tags=["memory"],
+            mode="refresh",
+        )
+        self.assertEqual(self.provider.doc_batches, [])
+
+        # Move triggers ZERO re-embeddings.
+        self.runtime.vault.move_object(card.id, "library/papers/graphs/graph-paper.md")
+        self.assertEqual(self.provider.doc_batches, [])
+
+        # Editing only main_claims re-embeds ONLY that 1 section.
+        self.runtime.vault.update_paper_card_with_report(
+            card.id,
+            sections={"main_claims": "Outperforms flat retrieval on multi-hop benchmarks."},
+            mode="refresh",
+        )
+        self.assertEqual(len(self.provider.doc_batches), 1)
+        self.assertEqual(len(self.provider.doc_batches[0]), 1)
+        self.assertIn("Main claims:", self.provider.doc_batches[0][0])
+        self.provider.doc_batches.clear()
+
+        # Editing title changes content_hash for all sections -> re-embeds both.
+        self.runtime.vault.update_paper_card_with_report(
+            card.id,
+            metadata={"title": "Renamed Graph Retrieval Paper"},
+            mode="refresh",
+        )
+        self.assertEqual(len(self.provider.doc_batches), 1)
+        self.assertEqual(len(self.provider.doc_batches[0]), 2)
+
+    def test_model_isolation_and_backfill_without_disk_reparse(self) -> None:
+        note, _ = self.runtime.vault.create_note(
+            title="Neural Memory",
+            content="Sparse associative memory networks for long context.",
+        )
+        conn = self.runtime.index.connection
+        assert conn is not None
+        q_a = self.provider.embed_query("associative memory networks")
+        hits_a = search_vectors(conn, q_a, "model-a", min_score=0.1)
+        self.assertEqual([h.id for h in hits_a], [note.id])
+        # Different model_id must never return model-a vectors.
+        hits_b_empty = search_vectors(conn, q_a, "model-b", min_score=0.1)
+        self.assertEqual(hits_b_empty, [])
+
+        # Switch to model-b on the same IndexService and run sync_index().
+        provider_b = _TrackingProvider(model_id="model-b", dimensions=128)
+        self.runtime.index.embedding_provider = provider_b
+        with patch.object(
+            self.runtime.vault,
+            "_safe_parse_object_path",
+            side_effect=AssertionError("unchanged files must not be re-parsed"),
+        ):
+            report = self.runtime.vault.sync_index()
+        self.assertEqual(report["unchanged"], 1)
+        self.assertEqual(report["embedded_documents"], 1)
+        self.assertEqual(report["embedded_chunks"], 1)
+        self.assertEqual(report["embedding_model"], "model-b")
+
+        hits_b = search_vectors(conn, provider_b.embed_query("associative memory"), "model-b")
+        self.assertEqual([h.id for h in hits_b], [note.id])
+
+    def test_writes_succeed_when_embedding_backend_fails_and_sync_backfills(self) -> None:
+        self.provider.fail_next = True
+        note, _ = self.runtime.vault.create_note(
+            title="Resilient Note",
+            content="Canonical write stays safe.",
+        )
+        card, _ = self.runtime.vault.create_paper_card(
+            title="Resilient Paper",
+            sections={"summary": "Paper survives offline embeddings."},
+        )
+        self.runtime.vault.append_to_note(note.id, "Appended line.")
+        self.runtime.vault.update_note(note.id, metadata={"tags": ["safe"]})
+        self.runtime.vault.update_paper_card_sections(
+            card.id,
+            sections={"why_relevant": "Tests fault tolerance."},
+            mode="fill-empty",
+        )
+        # FTS5 lexical search works even though embedding backend was offline.
+        self.assertEqual([r.id for r in self.runtime.index.search("Canonical")], [note.id])
+
+        # Backfill fails fast (only 1 batch attempt when offline).
+        self.provider.doc_batches.clear()
+        failed_report = self.runtime.vault.sync_index()
+        self.assertEqual(failed_report["embedding_errors"], 1)
+        self.assertEqual(failed_report["embedded_documents"], 0)
+
+        # Once backend recovers, sync_index backfills all missing docs.
+        self.provider.fail_next = False
+        recovered_report = self.runtime.vault.sync_index()
+        self.assertEqual(recovered_report["embedding_errors"], 0)
+        self.assertEqual(recovered_report["embedded_documents"], 2)
+        self.assertEqual(recovered_report["embedded_chunks"], 3)
+
+    def test_search_vectors_filters_cutoff_and_stdlib_fallback(self) -> None:
+        p1, _ = self.runtime.vault.create_paper_card(
+            title="Memory Paper 2023",
+            year=2023,
+            status="unread",
+            tags=["memory"],
+            sections={"summary": "Long-term memory paging for agents."},
+            relative_path="library/papers/mem/p1.md",
+        )
+        p2, _ = self.runtime.vault.create_paper_card(
+            title="Memory Paper 2025",
+            year=2025,
+            status="reviewed",
+            tags=["memory", "graph"],
+            sections={"summary": "Long-term memory graph retrieval for agents."},
+            relative_path="library/papers/mem/p2.md",
+        )
+        self.runtime.vault.create_note(
+            title="Cooking Recipe",
+            content="Sourdough bread fermentation baking temperature.",
+            tags=["food"],
+            relative_path="notes/inbox/cooking.md",
+        )
+
+        conn = self.runtime.index.connection
+        assert conn is not None
+        q_vec = self.provider.embed_query("long-term memory graph retrieval agents")
+
+        filtered = search_vectors(
+            conn,
+            q_vec,
+            "model-a",
+            object_types=["paper-card"],
+            path_scope="library/papers/mem",
+            tags=["GRAPH"],
+            status="reviewed",
+            year=2025,
+            year_min=2024,
+            year_max=2026,
+            min_score=0.05,
+        )
+        self.assertEqual([h.id for h in filtered], [p2.id])
+
+        # Verify year_max excludes p2 and selects p1.
+        older = search_vectors(conn, q_vec, "model-a", year_max=2024, min_score=0.05)
+        self.assertEqual([h.id for h in older], [p1.id])
+
+        # Verify min_score cutoff suppresses unrelated cooking note.
+        strict = search_vectors(conn, q_vec, "model-a", min_score=0.2)
+        self.assertNotIn("Cooking Recipe", [h.title for h in strict])
+
+        # Verify stdlib fallback matches when numpy import raises ImportError.
+        real_import = builtins.__import__
+
+        def block_numpy(name: str, *args: Any, **kwargs: Any) -> Any:
+            if name == "numpy":
+                raise ImportError("no numpy")
+            return real_import(name, *args, **kwargs)
+
+        with patch.object(builtins, "__import__", side_effect=block_numpy):
+            stdlib_hits = search_vectors(conn, q_vec, "model-a", top_k=5, min_score=0.05)
+        normal_hits = search_vectors(conn, q_vec, "model-a", top_k=5, min_score=0.05)
+        self.assertEqual([h.id for h in stdlib_hits], [h.id for h in normal_hits])
+        for left, right in zip(stdlib_hits, normal_hits, strict=True):
+            self.assertAlmostEqual(left.score, right.score, places=5)
+
+    def test_backfill_none_provider_is_noop(self) -> None:
+        index = IndexService(self.root / "var" / "plain.sqlite3")
+        try:
+            assert index.connection is not None
+            report = backfill_embeddings(index.connection, None)
+            self.assertEqual(report.embedding_backend, "none")
+            self.assertEqual(report.embedded_documents, 0)
+        finally:
+            index.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

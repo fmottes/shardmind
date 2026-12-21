@@ -116,24 +116,17 @@ def collapse_search_results(rows: list[sqlite3.Row], top_k: int) -> list[SearchR
     return [collapsed[document_id] for document_id in ordered_ids[:top_k]]
 
 
-def search_documents(
-    connection: sqlite3.Connection,
-    query: str,
+def build_document_filter_clauses(
     *,
     object_types: list[str] | None = None,
     path_scope: str | None = None,
-    top_k: int = 10,
     tags: list[str] | None = None,
     status: str | None = None,
     year: int | None = None,
     year_min: int | None = None,
     year_max: int | None = None,
-    offset: int = 0,
-) -> list[SearchResult]:
-    """Run section-weighted document-level FTS5 BM25 search with optional metadata filters."""
-    terms = parse_fts_terms(query)
-    if not terms:
-        return []
+) -> tuple[list[str], list[object]]:
+    """Build parameterized SQL WHERE clauses against documents alias `d`."""
     filters: list[str] = []
     filter_params: list[object] = []
     if object_types:
@@ -168,6 +161,36 @@ def search_documents(
     if year_max is not None:
         filters.append("d.year <= ?")
         filter_params.append(year_max)
+    return filters, filter_params
+
+
+def search_documents(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    object_types: list[str] | None = None,
+    path_scope: str | None = None,
+    top_k: int = 10,
+    tags: list[str] | None = None,
+    status: str | None = None,
+    year: int | None = None,
+    year_min: int | None = None,
+    year_max: int | None = None,
+    offset: int = 0,
+) -> list[SearchResult]:
+    """Run section-weighted document-level FTS5 BM25 search with optional metadata filters."""
+    terms = parse_fts_terms(query)
+    if not terms:
+        return []
+    filters, filter_params = build_document_filter_clauses(
+        object_types=object_types,
+        path_scope=path_scope,
+        tags=tags,
+        status=status,
+        year=year,
+        year_min=year_min,
+        year_max=year_max,
+    )
     where_clause = f"AND {' AND '.join(filters)}" if filters else ""
     quoted_terms = [_quote_fts_term(term) for term in terms]
     if len(quoted_terms) == 1:
