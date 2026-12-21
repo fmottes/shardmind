@@ -50,14 +50,12 @@ PAPER_CARD_SECTION_PATCH_GUIDANCE = (
     "instead of dumping everything into notes."
 )
 PAPER_CARD_CREATE_SECTIONS_GUIDANCE = (
-    "Optional initial section object for shardmind_create_paper_card using the same keys as "
-    "shardmind_edit_paper_card: summary, main_claims, why_relevant, limitations, notes, "
-    "related_links. Prefer putting synthesized content here during creation so the card is "
-    "usable in one tool call. Use sections.notes for raw source capture only, such as abstract "
-    "text, direct excerpts, bibliographic scraps, or stray observations. Do not put a "
-    "synthesized paper summary, claim list, relevance rationale, limitations list, or a second "
-    "mini-card in sections.notes. Do not include duplicate headings such as # Summary or ## Main "
-    "Claims inside sections.notes. " + PAPER_CARD_SECTION_PATCH_GUIDANCE
+    "Optional initial section object matching shardmind_edit_paper_card keys (summary, "
+    "main_claims, why_relevant, limitations, notes, related_links). Prefer putting "
+    "synthesized content here during creation so the card is usable in one tool call. "
+    "Use sections.notes for raw source capture only (abstract text, direct excerpts, "
+    "bibliographic scraps). Do not put a synthesized paper summary or claim list in "
+    "sections.notes. Do not include duplicate headings such as # Summary."
 )
 PAPER_CARD_METADATA_PATCH_GUIDANCE = (
     "Metadata patch object using: title (str), authors (list[str]), year (int or null), "
@@ -112,7 +110,7 @@ class PaperCardSectionsPatch(BaseModel):
     )
     related_links: str = Field(
         default="",
-        description="Markdown [[wikilinks]] or related URLs.",
+        description="Markdown [[wikilinks]] using file stems (not titles) or related URLs.",
     )
 
 
@@ -165,7 +163,10 @@ class NoteSectionsPatch(BaseModel):
 
     content: str = Field(
         default="",
-        description="Main note body for the # Content section.",
+        description=(
+            "Main note body for the # Content section. Use [[file-stem]] wikilinks for "
+            "internal links."
+        ),
     )
 
 
@@ -205,8 +206,9 @@ class KnowledgeTools:
             Literal["inbox", "scratch", "daily"] | None,
             Field(
                 description=(
-                    "Optional note folder under notes/. Use inbox for captured ideas, scratch "
-                    "for temporary work, and daily for day-specific notes."
+                    "Optional note folder under notes/ (defaults to inbox when relative_path "
+                    "is omitted; cannot be combined with relative_path). Use inbox for captured "
+                    "ideas, scratch for temporary work, and daily for day-specific notes."
                 )
             ),
         ] = None,
@@ -339,7 +341,11 @@ class KnowledgeTools:
             ),
         ] = None,
     ) -> dict[str, object]:
-        """Create a paper card with metadata plus optional canonical sections in one request."""
+        """Create a paper card with metadata and/or canonical sections in one call.
+
+        Requires at least one of title, url, or sections; rejects duplicates by title, url,
+        or citekey.
+        """
 
         def run() -> dict[str, object]:
             next_sections = self._optional_dict(sections, "sections")
@@ -449,7 +455,7 @@ class KnowledgeTools:
         ] = None,
         mode: Annotated[
             Literal["fill-empty", "refresh"] | None,
-            Field(description=EDIT_MODE_GUIDANCE),
+            Field(description=f"{EDIT_MODE_GUIDANCE} Defaults to refresh."),
         ] = None,
     ) -> dict[str, object]:
         """Edit supported sections, metadata, and tags on an existing note."""
@@ -523,7 +529,7 @@ class KnowledgeTools:
         ] = None,
         mode: Annotated[
             Literal["fill-empty", "refresh"] | None,
-            Field(description=EDIT_MODE_GUIDANCE),
+            Field(description=f"{EDIT_MODE_GUIDANCE} Defaults to fill-empty."),
         ] = None,
     ) -> dict[str, object]:
         """Edit canonical sections, metadata, and tags on an existing paper card."""
@@ -689,8 +695,8 @@ class KnowledgeTools:
             list[str] | None,
             Field(
                 description=(
-                    "Optional explicit object IDs included unconditionally as seeds and ranked "
-                    "first before expanded neighbors."
+                    "Optional explicit object IDs (up to 50) included unconditionally as seeds "
+                    "and ranked first before expanded neighbors."
                 )
             ),
         ] = None,
@@ -757,7 +763,10 @@ class KnowledgeTools:
             ),
         ] = None,
     ) -> dict[str, object]:
-        """Assemble a token-budgeted context block ranked by Personalized PageRank."""
+        """Assemble token-budgeted full context ranked by Personalized PageRank.
+
+        Prefer over search + multiple get_object calls. Requires query, seed_ids, or both.
+        """
 
         def run() -> dict[str, object]:
             if query is not None:
@@ -803,7 +812,10 @@ class KnowledgeTools:
             ),
         ],
     ) -> dict[str, object]:
-        """Move an existing object to a new allowed path without changing its id."""
+        """Move an existing object to a new allowed path without changing its id.
+
+        Renaming the file stem can break incoming [[old-stem]] wikilinks.
+        """
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")
@@ -858,7 +870,10 @@ class KnowledgeTools:
         open_world=False,
     )
     def reindex_all(self) -> dict[str, object]:
-        """Rebuild the derived SQLite index from the current vault contents."""
+        """Rebuild the derived SQLite index from scratch.
+
+        Use only for full repair when sync_index is insufficient.
+        """
 
         def run() -> dict[str, object]:
             records, skipped_paths = self.vault.list_indexable_objects_with_stats()
@@ -882,7 +897,10 @@ class KnowledgeTools:
         open_world=False,
     )
     def sync_index(self) -> dict[str, object]:
-        """Incrementally synchronize the derived SQLite index with changed vault files."""
+        """Incrementally sync the SQLite index with added, modified, or deleted vault files.
+
+        Preferred routine refresh after external edits.
+        """
 
         def run() -> dict[str, object]:
             return {"ok": True, "result": self.vault.sync_index()}
@@ -921,18 +939,21 @@ class KnowledgeTools:
         ] = None,
         year: Annotated[
             StrictInt | None,
-            Field(description="Optional exact publication year filter."),
+            Field(description="Optional paper-card exact publication year filter."),
         ] = None,
         year_min: Annotated[
             StrictInt | None,
-            Field(description="Optional minimum publication year filter (inclusive)."),
+            Field(description="Optional paper-card minimum publication year filter (inclusive)."),
         ] = None,
         year_max: Annotated[
             StrictInt | None,
-            Field(description="Optional maximum publication year filter (inclusive)."),
+            Field(description="Optional paper-card maximum publication year filter (inclusive)."),
         ] = None,
     ) -> dict[str, object]:
-        """List indexed notes and paper cards with optional type, path, and metadata filters."""
+        """List indexed notes and paper cards (most recently updated first).
+
+        Supports optional type, path, and paper-card metadata filters.
+        """
 
         def run() -> dict[str, object]:
             objects = self.live.list_live_objects(
@@ -1017,9 +1038,7 @@ class KnowledgeTools:
         ] = 10,
         tags: Annotated[
             list[str] | None,
-            Field(
-                description=("Optional tag filter; only objects matching these tags are returned.")
-            ),
+            Field(description="Optional tag filter (all tags required, case-insensitive)."),
         ] = None,
         status: Annotated[
             PaperStatus | None,
@@ -1027,22 +1046,25 @@ class KnowledgeTools:
         ] = None,
         year: Annotated[
             StrictInt | None,
-            Field(description="Optional exact publication year filter."),
+            Field(description="Optional paper-card exact publication year filter."),
         ] = None,
         year_min: Annotated[
             StrictInt | None,
-            Field(description="Optional minimum publication year filter (inclusive)."),
+            Field(description="Optional paper-card minimum publication year filter (inclusive)."),
         ] = None,
         year_max: Annotated[
             StrictInt | None,
-            Field(description="Optional maximum publication year filter (inclusive)."),
+            Field(description="Optional paper-card maximum publication year filter (inclusive)."),
         ] = None,
         offset: Annotated[
             StrictInt,
             Field(ge=0, description="Number of ranked results to skip for pagination."),
         ] = 0,
     ) -> dict[str, object]:
-        """Run lexical search over indexed notes and paper cards with optional filters."""
+        """Run cross-section lexical search returning lightweight metadata and snippets.
+
+        Supports multi-term AND across sections, quoted phrases, and Porter stemming.
+        """
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(query, "query")

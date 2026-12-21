@@ -13,10 +13,12 @@ from shardmind.mcp.tools import KnowledgeTools
 SERVER_INSTRUCTIONS = (
     "ShardMind is a local-first research memory and citation graph backed by canonical "
     "Markdown files and a derived SQLite index. It stores typed notes (note-...) and "
-    "paper cards (paper-...). Search or inspect tags before creating duplicates, use "
-    "Markdown [[wikilinks]] with returned file stems to connect notes and cite papers, "
-    "traverse connections with shardmind_get_links, and assemble token-budgeted "
-    "graph-ranked context with shardmind_get_context."
+    "paper cards (paper-...). Use shardmind_search or shardmind_list_objects to discover "
+    "IDs and check for duplicates, shardmind_get_object to read one item, "
+    "shardmind_get_context to assemble token-budgeted multi-document context in one call, "
+    "and shardmind_get_links to inspect citations, backlinks, and unresolved links. "
+    "Connect notes and cite papers using Markdown [[wikilinks]] with returned file stems "
+    "(not titles), and use shardmind_sync_index for routine refreshes after manual disk edits."
 )
 
 

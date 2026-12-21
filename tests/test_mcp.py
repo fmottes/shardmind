@@ -2004,6 +2004,22 @@ class MCPToolsTest(unittest.TestCase):
         ]["description"]
         self.assertEqual(move_desc.lower().count("vault-relative markdown path"), 1)
 
+        edit_note_mode = server._tool_manager._tools["shardmind_edit_note"].parameters[  # noqa: SLF001
+            "properties"
+        ]["mode"]["description"]
+        self.assertIn("Defaults to refresh.", edit_note_mode)
+
+        edit_paper_mode = server._tool_manager._tools["shardmind_edit_paper_card"].parameters[  # noqa: SLF001
+            "properties"
+        ]["mode"]["description"]
+        self.assertIn("Defaults to fill-empty.", edit_paper_mode)
+
+        create_paper_sections = server._tool_manager._tools[  # noqa: SLF001
+            "shardmind_create_paper_card"
+        ].parameters["properties"]["sections"]["description"]
+        self.assertNotIn("summary=high-level", create_paper_sections)
+        self.assertEqual(create_paper_sections.count("main_claims"), 1)
+
     def test_get_context_drops_removed_incoming_renamed_target_and_refreshes_tags(self) -> None:
         seed = self.runtime.tools.create_note(
             title="Seed Node",
