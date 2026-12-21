@@ -1,6 +1,6 @@
 [project]
 name = "shardmind"
-version = "0.3.0"
+version = "0.3.1"
 description = "MCP-first local research memory system."
 keywords = ["mcp", "research", "memory", "knowledge-graph", "markdown", "sqlite"]
 readme = "README.md"
