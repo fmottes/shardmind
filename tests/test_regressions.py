@@ -243,6 +243,37 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(p.exists())
         self.assertFalse((self.v / "archive/moved.md").exists())
 
+    def test_external_move_rolls_back_markers_on_failure(self):
+        path = "notes/plain.md"
+        target = "archive/dest.md"
+        (self.v / path).write_text("keep me")
+        obj = self.t.get_object(relative_path=path)["result"]
+        with patch("shardmind.vault.service.os.link", side_effect=OSError("link failed")):
+            result = self.t.move_object(obj["id"], target, expected_revision=obj["revision"])
+        self.assertEqual(result["error"]["code"], "WRITE_FAILED")
+        self.assertEqual(self.t.get_object(obj["id"])["result"]["path"], path)
+        (self.v / target).write_text("different note")
+        self.assertNotEqual(self.t.get_object(relative_path=target)["result"]["id"], obj["id"])
+
+    def test_failed_identity_write_leaves_external_source_in_place(self):
+        path = "notes/plain.md"
+        (self.v / path).write_text("keep me")
+        obj = self.t.get_object(relative_path=path)["result"]
+        with patch.object(self.r.vault, "_write_object", side_effect=OSError("disk full")):
+            result = self.t.move_object(
+                obj["id"], "archive/dest.md", expected_revision=obj["revision"]
+            )
+        self.assertEqual(result["error"]["code"], "WRITE_FAILED")
+        self.assertEqual((self.v / path).read_text(), "keep me")
+        self.assertFalse((self.v / "archive/dest.md").exists())
+
+    def test_stale_live_read_cannot_undo_newer_write(self):
+        note, path = self.r.vault.create_note("stalecontent", title="Draft")
+        self.t.edit_note(note.id, sections={"content": "currentcontent"})
+        self.assertFalse(self.r.vault._try_reindex_if_available(note, path))
+        self.assertEqual(self.t.search("stalecontent")["result"]["results"], [])
+        self.assertTrue(self.t.search("currentcontent")["result"]["results"])
+
     def test_external_metadata_patch_preserves_other_bytes(self):
         p = self.v / "notes/obsidian.md"
         before = (

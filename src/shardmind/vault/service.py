@@ -6,7 +6,8 @@ import json
 import os
 import re
 import sqlite3
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
@@ -315,6 +316,7 @@ class VaultService:
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
         mode: str = "refresh",
+        expected_revision: str | None = None,
     ) -> tuple[Note, str]:
         note, relative_path, _, _, _ = self.update_note_with_report(
             note_id_value,
@@ -323,6 +325,7 @@ class VaultService:
             add_tags=add_tags,
             remove_tags=remove_tags,
             mode=mode,
+            expected_revision=expected_revision,
         )
         return note, relative_path
 
@@ -423,6 +426,7 @@ class VaultService:
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
         mode: str = "fill-empty",
+        expected_revision: str | None = None,
     ) -> tuple[PaperCard, str]:
         paper_card, relative_path, _, _, _ = self.update_paper_card_with_report(
             paper_card_id_value,
@@ -431,6 +435,7 @@ class VaultService:
             add_tags=add_tags,
             remove_tags=remove_tags,
             mode=mode,
+            expected_revision=expected_revision,
         )
         return paper_card, relative_path
 
@@ -487,12 +492,12 @@ class VaultService:
         source_text = self._mutation_source(record, relative_path, expected_revision)
         target = self.vault_path / relative_path
         self._ensure_within_vault(target, relative_path)
-        self._verify_source(target, source_text)
         try:
-            target.unlink()
+            with self._prepare_identity_change(record, relative_path):
+                self._verify_source(target, source_text)
+                target.unlink()
         except OSError as exc:
             raise WriteFailedError(f"Could not delete object at '{relative_path}'.") from exc
-        self._retire_external_id(record, relative_path)
         self._prune_empty_parent_dirs(target.parent, stop_dir=self._prune_stop_dir(relative_path))
         if self.index is not None:
             with after_commit(relative_path):
@@ -520,20 +525,22 @@ class VaultService:
             raise DuplicateObjectError(f"An object already exists at '{target_relative_path}'.")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            self._verify_source(source, source_text)
-            if target.exists() and source.samefile(target):
-                if target.name.casefold() != source.name.casefold() or not target.parent.samefile(
-                    source.parent
-                ):
-                    raise DuplicateObjectError("Destination is a hard link to the source.")
-                source.rename(target)
-            else:
-                os.link(source, target)
-                try:
-                    source.unlink()
-                except OSError:
-                    target.unlink()
-                    raise
+            with self._prepare_identity_change(record, current_relative_path, target_relative_path):
+                self._verify_source(source, source_text)
+                if target.exists() and source.samefile(target):
+                    if (
+                        target.name.casefold() != source.name.casefold()
+                        or not target.parent.samefile(source.parent)
+                    ):
+                        raise DuplicateObjectError("Destination is a hard link to the source.")
+                    source.rename(target)
+                else:
+                    os.link(source, target)
+                    try:
+                        source.unlink()
+                    except OSError:
+                        target.unlink()
+                        raise
         except FileExistsError as exc:
             raise DuplicateObjectError(
                 f"An object already exists at '{target_relative_path}'."
@@ -547,9 +554,6 @@ class VaultService:
             stop_dir=self._prune_stop_dir(current_relative_path),
         )
         if record.id.startswith("external-"):
-            with after_commit(target_relative_path):
-                self._write_object(identity_path(target_relative_path), record.id)
-            self._retire_external_id(record, current_relative_path)
             with after_commit(target_relative_path):
                 record.title = self._parse_text(target, source_text).title
         self._index_after_write(record, target_relative_path)
@@ -616,8 +620,7 @@ class VaultService:
         if scanned is not None:
             reindexed = self._try_reindex_if_available(scanned[0], scanned[1])
             return ("moved" if reindexed else "conflict", scanned)
-        if self.index is not None:
-            self.index.remove_object(object_id)
+        self._remove_missing_entry(object_id, relative_path)
         return ("deleted", None)
 
     def reconcile_index_entry(
@@ -649,9 +652,16 @@ class VaultService:
         if scanned is not None:
             self._try_reindex_if_available(scanned[0], scanned[1])
             return scanned
-        if self.index is not None:
-            self.index.remove_object(object_id)
+        self._remove_missing_entry(object_id, relative_path)
         return None
+
+    @serialized
+    def _remove_missing_entry(self, object_id: str, relative_path: str) -> None:
+        if self.index is None or self.index.get_path(object_id) != relative_path:
+            return
+        current = self._safe_parse_object_path(self.vault_path / relative_path)
+        if current is None or current[0].id != object_id:
+            self.index.remove_object(object_id)
 
     def list_objects_strict(self) -> list[tuple[ObjectRecord, str]]:
         """List all vault objects and fail fast on malformed files."""
@@ -922,6 +932,7 @@ class VaultService:
         if report and report.embedding_errors:
             warn("Embeddings unavailable. Run shardmind_sync_index when the backend recovers.")
 
+    @serialized
     def _try_reindex_if_available(
         self,
         record: ObjectRecord,
@@ -932,6 +943,13 @@ class VaultService:
     ) -> bool:
         if self.index is None:
             return True
+        # A stale read must not undo a newer write or reattach a moved ID.
+        current_stat = self._stat_relative_path(relative_path)
+        if mtime_ns is not None and current_stat != (mtime_ns, size):
+            return False
+        if self._read_from_relative_path(relative_path) != (record, relative_path):
+            return False
+        mtime_ns, size = current_stat
         previous = self.index.get_path(record.id)
         if previous and previous != relative_path:
             existing = self._safe_parse_object_path(self.vault_path / previous)
@@ -1114,10 +1132,36 @@ class VaultService:
             values,
         )
 
-    def _retire_external_id(self, record: ObjectRecord, path: str) -> None:
-        if record.id.startswith("external-"):
-            with after_commit(path):
-                self._write_object(identity_path(path), "external-" + uuid4().hex)
+    @contextmanager
+    def _prepare_identity_change(
+        self, record: ObjectRecord, source: str, destination: str | None = None
+    ) -> Iterator[None]:
+        """Prepare external IDs under the vault lock before committing a move or deletion."""
+        if not record.id.startswith("external-"):
+            yield
+            return
+
+        changes = []
+        if destination is not None:
+            changes.append((destination, record.id))
+        changes.append((source, "external-" + uuid4().hex))
+        rollback: list[tuple[str, str | None]] = []
+        try:
+            for path, value in changes:
+                marker = identity_path(path)
+                target = self.vault_path / marker
+                self._ensure_within_vault(target, marker)
+                previous = target.read_text(encoding="ascii") if target.exists() else None
+                self._write_object(marker, value)
+                rollback.append((marker, previous))
+            yield
+        except BaseException:
+            for marker, previous in reversed(rollback):
+                if previous is None:
+                    (self.vault_path / marker).unlink(missing_ok=True)
+                else:
+                    self._write_object(marker, previous)
+            raise
 
     def _mutation_source(
         self, record: ObjectRecord, path: str, expected_revision: str | None
