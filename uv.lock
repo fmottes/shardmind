@@ -1797,9 +1797,12 @@ version = "0.4.0"
 source = { editable = "." }
 dependencies = [
     { name = "filelock" },
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "mcp" },
     { name = "pyyaml" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 
 [package.optional-dependencies]
@@ -1817,12 +1820,15 @@ semantic = [
 requires-dist = [
     { name = "fastembed", marker = "extra == 'semantic'" },
     { name = "filelock", specifier = ">=3.13" },
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "mcp", specifier = ">=1.26,<1.27" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'semantic'" },
     { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'" },
+    { name = "starlette" },
+    { name = "uvicorn" },
 ]
 provides-extras = ["dev", "semantic"]
 
