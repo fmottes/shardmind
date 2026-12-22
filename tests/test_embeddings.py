@@ -4,8 +4,10 @@ import io
 import json
 import math
 import os
+import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -604,6 +606,47 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                     provider.embed_query("slow")
                 self.assertIsNone(provider._worker)
 
+    def test_timeout_does_not_wait_for_an_inherited_pipe(self) -> None:
+        # Keep another writer open after the direct child dies, like a
+        # descendant that inherited the worker's protocol descriptor.
+        read_fd, write_fd = os.pipe()
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(5)"],
+            stdin=subprocess.PIPE,
+            stdout=write_fd,
+            text=True,
+        )
+        worker.stdout = os.fdopen(read_fd, "r")
+        provider = FastEmbedEmbeddingProvider(timeout_seconds=0.1)
+        provider._worker = worker
+        release = threading.Event()
+
+        def hold_pipe() -> None:
+            release.wait(timeout=2)
+            os.close(write_fd)
+
+        holder = threading.Thread(target=hold_pipe)
+        holder.start()
+        try:
+            start = time.monotonic()
+            with self.assertRaisesRegex(EmbeddingError, "timed out"):
+                provider.embed_query("slow")
+            self.assertLess(time.monotonic() - start, 1.5)
+            self.assertIsNotNone(worker.poll())
+            self.assertIsNone(provider._worker)
+            self.assertIsNone(provider._ipc)
+        finally:
+            release.set()
+            holder.join()
+            provider.close()
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait(timeout=2)
+        deadline = time.monotonic() + 1
+        while not worker.stdout.closed and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue(worker.stdout.closed)
+
     def test_isolated_worker_recovers_after_external_kill(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             stub_dir = Path(tempdir)
@@ -643,8 +686,6 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 provider.close()
 
     def test_isolated_worker_handles_non_dict_json_and_continues(self) -> None:
-        import subprocess
-
         with tempfile.TemporaryDirectory() as tempdir:
             stub_dir = Path(tempdir)
             (stub_dir / "fastembed.py").write_text(

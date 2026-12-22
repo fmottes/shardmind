@@ -15,8 +15,9 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
+from queue import SimpleQueue
 from typing import Any
 
 from shardmind.embeddings.base import (
@@ -35,6 +36,49 @@ def _cleanup_provider(ref: weakref.ReferenceType[FastEmbedEmbeddingProvider]) ->
     provider = ref()
     if provider is not None:
         provider.close()
+
+
+class _WorkerIO:
+    """One owner for both buffered pipes, including closing them.
+
+    An inherited descriptor can delay EOF beyond the lifetime of the worker.
+    A daemon thread avoids the unconditional join at interpreter exit that a
+    ThreadPoolExecutor would impose in that case.
+    """
+
+    def __init__(self, worker: subprocess.Popen[str]) -> None:
+        self.requests: SimpleQueue[tuple[str, Future[str]] | None] = SimpleQueue()
+        self.thread = threading.Thread(
+            target=self._run, args=(worker,), name="fastembed-ipc", daemon=True
+        )
+        self.thread.start()
+
+    def _run(self, worker: subprocess.Popen[str]) -> None:
+        assert worker.stdin is not None and worker.stdout is not None
+        try:
+            while (item := self.requests.get()) is not None:
+                request, response = item
+                try:
+                    worker.stdin.write(request + "\n")
+                    worker.stdin.flush()
+                    response.set_result(worker.stdout.readline())
+                except (OSError, ValueError) as exc:
+                    response.set_exception(EmbeddingError(f"FastEmbed worker IPC failed: {exc}"))
+                    return
+                finally:
+                    del item, request, response
+        finally:
+            for stream in (worker.stdin, worker.stdout):
+                with contextlib.suppress(OSError):
+                    stream.close()
+
+    def exchange(self, request: str, timeout: float) -> str:
+        response: Future[str] = Future()
+        self.requests.put((request, response))
+        return response.result(timeout=timeout)
+
+    def stop(self) -> None:
+        self.requests.put(None)
 
 
 class FastEmbedEmbeddingProvider:
@@ -71,7 +115,7 @@ class FastEmbedEmbeddingProvider:
         ):
             raise ValueError("timeout_seconds must be finite and positive.")
         self._timeout_seconds = timeout_seconds
-        self._ipc: ThreadPoolExecutor | None = None
+        self._ipc: _WorkerIO | None = None
         self._model_name = clean_model
         self._cache_dir = cache_dir
         self._idle_unload_seconds = idle_unload_seconds
@@ -214,28 +258,16 @@ class FastEmbedEmbeddingProvider:
                 "dimensions": self._requested_dimensions,
             }
         )
-        # Reuse one I/O thread for the worker's lifetime. Run both pipe
-        # operations there, since a stalled worker may also stop reading stdin.
-        reader, writer = worker.stdout, worker.stdin
-
-        def exchange() -> str:
-            writer.write(request + "\n")
-            writer.flush()
-            return reader.readline()
-
         if self._ipc is None:
-            self._ipc = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fastembed-ipc")
-        response = self._ipc.submit(exchange)
+            self._ipc = _WorkerIO(worker)
         try:
-            response_line = response.result(timeout=self._request_timeout(len(texts)))
+            response_line = self._ipc.exchange(request, self._request_timeout(len(texts)))
         except TimeoutError as exc:
-            with contextlib.suppress(OSError):
-                worker.kill()
-            self._terminate_worker_locked()
+            self._terminate_worker_locked(force=True)
             raise EmbeddingError("FastEmbed worker request timed out.") from exc
-        except OSError as exc:
-            self._terminate_worker_locked()
-            raise EmbeddingError(f"FastEmbed worker IPC failed: {exc}") from exc
+        except EmbeddingError:
+            self._terminate_worker_locked(force=True)
+            raise
         if not response_line:
             self._terminate_worker_locked()
             raise EmbeddingError("FastEmbed worker exited unexpectedly.")
@@ -344,37 +376,31 @@ class FastEmbedEmbeddingProvider:
             self._model = None
             gc.collect()
 
-    def _terminate_worker_locked(self) -> None:
-        worker = self._worker
-        self._worker = None
+    def _terminate_worker_locked(self, *, force: bool = False) -> None:
+        worker, self._worker = self._worker, None
+        ipc, self._ipc = self._ipc, None
         self._worker_model_loaded = False
-        if self._ipc is not None:
-            self._ipc.shutdown(wait=True)
-            self._ipc = None
-        if worker is None:
-            return
-        if worker.poll() is None and worker.stdin is not None:
-            try:
-                worker.stdin.write(json.dumps({"op": "shutdown"}) + "\n")
-                worker.stdin.flush()
-            except OSError:
-                pass
-        for stream in (worker.stdin, worker.stdout):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-        if worker.poll() is None:
-            try:
-                worker.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                worker.terminate()
-                try:
+        if ipc is not None:
+            # Closing stdin signals EOF for an idle worker. Never close the
+            # buffered pipes here: readline or flush may hold their locks.
+            ipc.stop()
+        if worker is not None and worker.poll() is None:
+            if not force:
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     worker.wait(timeout=2.0)
-                except subprocess.TimeoutExpired:
+            if worker.poll() is None:
+                with contextlib.suppress(OSError):
                     worker.kill()
+                with contextlib.suppress(subprocess.TimeoutExpired):
                     worker.wait(timeout=2.0)
+        if ipc is not None:
+            ipc.thread.join(timeout=0.1)
+        elif worker is not None:
+            # A worker that never received a request has no pipe owner.
+            for stream in (worker.stdin, worker.stdout):
+                if stream is not None:
+                    with contextlib.suppress(OSError):
+                        stream.close()
 
     def _has_active_runtime_locked(self) -> bool:
         if self._isolate_process:
