@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Sequence
 
@@ -73,12 +74,12 @@ def build_fts_query(raw_query: str) -> str:
 
 
 def encode_tags(tags: list[str]) -> str:
-    if not tags:
-        return ""
-    return "|" + "|".join(tags) + "|"
+    return json.dumps(tags, ensure_ascii=False)
 
 
 def decode_tags(encoded: str) -> list[str]:
+    if encoded.startswith("["):
+        return list(json.loads(encoded))
     return [tag for tag in encoded.strip("|").split("|") if tag]
 
 

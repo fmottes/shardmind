@@ -43,12 +43,17 @@ def normalize_and_validate_tag(raw: str) -> str:
     return tag
 
 
-def normalize_tag_list(tags: list[str]) -> list[str]:
+def normalize_tag_list(tags: list[str], *, external: bool = False) -> list[str]:
     """Validate each tag, dedupe case-insensitively; first spelling wins."""
     seen_lower: set[str] = set()
     out: list[str] = []
     for raw in tags:
-        normalized = normalize_and_validate_tag(raw)
+        if external:
+            normalized = raw.strip().removeprefix("#").strip()
+            if not normalized or any(c in normalized for c in "\r\n\0"):
+                raise InvalidInputError("External tags must be non-empty single lines.")
+        else:
+            normalized = normalize_and_validate_tag(raw)
         key = normalized.casefold()
         if key in seen_lower:
             continue

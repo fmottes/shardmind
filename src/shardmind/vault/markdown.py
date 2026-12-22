@@ -32,7 +32,7 @@ def split_document(text: str) -> tuple[str | None, str]:
     return match[1], text[match.end() :]
 
 
-def parse_frontmatter(raw: str) -> dict[str, object]:
+def parse_frontmatter(raw: str, *, tolerate_legacy_quotes: bool = True) -> dict[str, object]:
     # Read scalars as strings, including ISO timestamps and tags like 'yes'.
     # Only the publication year has integer semantics.
     try:
@@ -40,14 +40,14 @@ def parse_frontmatter(raw: str) -> dict[str, object]:
     except (yaml.YAMLError, RecursionError) as exc:
         # Tolerate a malformed quoted scalar on a single line in older files.
         # Metadata patches still require a valid mapping in the original text.
-        if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark:
+        if tolerate_legacy_quotes and isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark:
             lines = raw.splitlines(keepends=True)
             i = exc.problem_mark.line
             if i < len(lines):
                 match = re.fullmatch(r'([\w-]+:\s*)(".*")', lines[i].rstrip())
-                if match and not match[2].startswith('"\\'):
+                if match:
                     lines[i] = match[1] + json.dumps(match[2]) + "\n"
-                    return parse_frontmatter("".join(lines))
+                    return parse_frontmatter("".join(lines), tolerate_legacy_quotes=False)
         raise ValueError("Invalid YAML frontmatter.") from exc
     if node is None:
         return {}
@@ -59,7 +59,10 @@ def parse_frontmatter(raw: str) -> dict[str, object]:
             return ""
         if item.style is None and item.value.lower() in {"null", "~"}:
             return ""
-        return str(item.value)
+        # YAML escapes can decode into lone surrogates that SQLite cannot store.
+        value = str(item.value)
+        value.encode("utf-8")
+        return value
 
     values: dict[str, object] = {}
     for key, value in node.value:

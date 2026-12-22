@@ -35,6 +35,13 @@ def _patch_header(raw: str, changes: dict[str, object], newline: str) -> str:
         # to the next key. Stop at the last value token instead.
         start = node.start_mark.index
         end = node.end_mark.index
+        if isinstance(node, yaml.SequenceNode) and any(
+            not isinstance(item, yaml.ScalarNode)
+            or item.start_mark.index < start
+            or raw[item.start_mark.index : item.end_mark.index].startswith(("&", "*", "!"))
+            for item in node.value
+        ):
+            raise InvalidInputError(f"Cannot safely replace complex YAML field '{field}'.")
         if isinstance(node, yaml.SequenceNode) and not node.flow_style:
             end = node.value[-1].end_mark.index
         if isinstance(node, yaml.MappingNode) or raw[start:end].startswith(("&", "*", "!")):
@@ -79,6 +86,8 @@ def patch_document(
     }
     external = record.id.startswith("external-")
     if not external:
+        if isinstance(record, Note) and not re.match(r"\A(?:\r?\n)*# Content(?:\r?\n|\Z)", body):
+            raise InvalidInputError("Restore the managed note's # Content heading before editing.")
         changes["updated_at"] = record.updated_at
     if changes:
         header = _patch_header(raw or "", changes, newline)
@@ -97,15 +106,14 @@ def patch_document(
             if body.endswith(newline)
             else newline * 2
         )
-        body += separator + append.replace("\r\n", "\n").replace("\n", newline) + newline
+        addition = append.replace("\r\n", "\n").replace("\n", newline)
+        body += separator + addition
+        if not body.endswith(newline):
+            body += newline
     elif isinstance(record, Note):
         if "sections.content" in fields:
-            heading = "" if external else "# Content" + newline * 2
-            body = (
-                heading
-                + record.sections.content.replace("\r\n", "\n").replace("\n", newline)
-                + newline
-            )
+            content = record.sections.content.replace("\r\n", "\n").replace("\n", newline)
+            body = content if external else "# Content" + newline * 2 + content + newline
     else:
         spans = list(heading_spans(body))
         sections = {f.split(".", 1)[1] for f in fields if f.startswith("sections.")}
@@ -125,6 +133,8 @@ def patch_document(
     if prefix and prefix != "\ufeff" and not prefix.endswith("\n") and body:
         prefix += newline
     text = prefix + body
+    if external and split_document(text)[1] != body:
+        raise InvalidInputError("Changing frontmatter via a body edit is unsupported.")
     if isinstance(record, PaperCard):
         validate_paper_text(text, record)
     return text

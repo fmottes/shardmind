@@ -256,6 +256,72 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(p.read_bytes(), before.replace("[old]", '["old", "new"]').encode())
         self.assertEqual(self.t.list_tags()["result"]["tag_counts"], {"old": 1, "new": 1})
 
+    def test_external_body_and_custom_tags(self):
+        path = "notes/freeform.md"
+        file = self.v / path
+        file.write_bytes(b"---\r\naliases: [A]\r\n---\r\n# One\r\n# Two")
+        obj = self.t.get_object(relative_path=path)["result"]
+        body = "    code\ntext  \n\n"
+        result = self.t.edit_note(
+            obj["id"],
+            sections={"content": body},
+            add_tags=["日本語", "a|b", "two words"],
+            expected_revision=obj["revision"],
+        )
+        self.assertTrue(result["ok"], result)
+        saved = file.read_bytes()
+        self.assertTrue(saved.endswith(b"---\r\n    code\r\ntext  \r\n\r\n"))
+        self.assertIn(b"aliases: [A]\r\n", saved)
+        self.assertNotIn(b"# Content", saved)
+        self.assertEqual(
+            self.t.search("code")["result"]["results"][0]["tags"], ["日本語", "a|b", "two words"]
+        )
+        stale = self.t.delete_object(obj["id"], expected_revision=obj["revision"])
+        self.assertEqual(stale["error"]["code"], "WRITE_CONFLICT")
+        self.assertEqual(file.read_bytes(), saved)
+
+    def test_refuse_destructive_external_metadata_changes(self):
+        path = "archive/free.md"
+        file = self.v / path
+        for header in [
+            "tags: [a, {b: c}]",
+            "a: &ref abc\ntags:\n  - *ref",
+            "tags:\n  - first # explanation\n  - other",
+        ]:
+            before = f"---\n{header}\n---\n# Fine\n"
+            file.write_text(before)
+            obj = self.t.get_object(relative_path=path)["result"]
+            result = self.t.edit_note(
+                obj["id"], add_tags=["more"], expected_revision=obj["revision"]
+            )
+            self.assertEqual(result["error"]["code"], "INVALID_INPUT")
+            self.assertEqual(file.read_text(), before)
+
+    def test_refuse_frontmatter_injection_via_external_body(self):
+        path = "archive/plain.md"
+        file = self.v / path
+        file.write_text("Original")
+        obj = self.t.get_object(relative_path=path)["result"]
+        result = self.t.edit_note(
+            obj["id"],
+            sections={"content": "---\ntitle: changed\n---\nhi"},
+            expected_revision=obj["revision"],
+        )
+        self.assertEqual(result["error"]["code"], "INVALID_INPUT")
+        self.assertEqual(file.read_text(), "Original")
+
+    def test_managed_append_preserves_hard_breaks_and_requires_heading(self):
+        note, path = self.r.vault.create_note("text")
+        file = self.v / path
+        file.write_text(file.read_text().rstrip() + "  \n\n\n")
+        result = self.t.append_to_note(note.id, "extra")
+        self.assertTrue(result["ok"], result)
+        self.assertTrue(file.read_text().endswith("text  \n\n\nextra\n"))
+        before = file.read_text().replace("# Content", "# Different")
+        file.write_text(before)
+        self.assertFalse(self.t.append_to_note(note.id, "oops")["ok"])
+        self.assertEqual(file.read_text(), before)
+
     def test_reuse_path_then_sync(self):
         n, path = self.r.vault.create_note("old", relative_path="notes/a.md")
         (self.v / path).unlink()

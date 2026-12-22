@@ -70,7 +70,7 @@ PAPER_CARD_METADATA_PATCH_GUIDANCE = (
 )
 NOTE_SECTION_PATCH_GUIDANCE = (
     "Section patch object for notes. Supported key: content. Use this to replace or seed the "
-    "main # Content section."
+    "main # Content section. For external Markdown, content replaces the entire body after YAML."
 )
 NOTE_METADATA_PATCH_GUIDANCE = (
     "Metadata patch object for notes. Supported keys: title (str), tags (list[str])."
@@ -170,7 +170,8 @@ class NoteSectionsPatch(BaseModel):
     content: str = Field(
         default="",
         description=(
-            "Main note body for the # Content section. Use [[file-stem]] wikilinks for "
+            "Body after YAML for external Markdown or # Content for managed notes. "
+            "Use [[file-stem]] wikilinks for "
             "internal links."
         ),
     )
@@ -392,7 +393,7 @@ class KnowledgeTools:
             str,
             Field(
                 description=(
-                    "Content to append to the existing # Content section without replacing "
+                    "Text to append to a managed note or external Markdown without replacing "
                     "current text. "
                     f"{WIKILINK_GUIDANCE}"
                 )
@@ -406,7 +407,7 @@ class KnowledgeTools:
         ] = None,
         expected_revision: Revision = None,
     ) -> dict[str, object]:
-        """Append content to the canonical Content section of an existing note."""
+        """Append to # Content on a managed note or the end of an external Markdown file."""
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")

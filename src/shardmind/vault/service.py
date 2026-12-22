@@ -221,11 +221,9 @@ class VaultService:
             raise InvalidInputError("Appending currently supports only the Content section.")
         note, relative_path = self.read_note(note_id_value)
         source_text = self._mutation_source(note, relative_path, expected_revision)
-        appended = content.strip()
-        if not appended:
+        appended = content if note.id.startswith("external-") else content.strip()
+        if not appended.strip():
             raise InvalidInputError("Append content must not be empty.")
-        existing = note.sections.content.rstrip()
-        note.sections.content = f"{existing}\n\n{appended}".strip()
         note.updated_at = self._timestamp(self._now())
         self._patch(note, relative_path, source_text, [], append=appended)
         self._index_after_write(note, relative_path)
@@ -263,7 +261,7 @@ class VaultService:
             if mode == "fill-empty" and not self._is_empty(current_value):
                 skipped_fields.append(field_label)
                 continue
-            next_value = value.strip()
+            next_value = value if note.id.startswith("external-") else value.strip()
             if next_value != current_value:
                 note.sections.content = next_value
                 changed = True
@@ -271,7 +269,9 @@ class VaultService:
         for field_name, meta_value in (metadata or {}).items():
             if field_name not in SAFE_NOTE_METADATA_FIELDS:
                 raise InvalidInputError(f"Unsupported note metadata field '{field_name}'.")
-            normalized_value = self._normalize_note_metadata_value(field_name, meta_value)
+            normalized_value = self._normalize_note_metadata_value(
+                field_name, meta_value, external=note.id.startswith("external-")
+            )
             current_meta_value = getattr(note, field_name)
             field_label = f"metadata.{field_name}"
             if mode == "fill-empty" and not self._is_empty(current_meta_value):
@@ -284,6 +284,7 @@ class VaultService:
         if add_tags is not None or remove_tags is not None:
             next_tags = self._apply_tag_deltas(
                 note.tags,
+                external=note.id.startswith("external-"),
                 add_tags=add_tags,
                 remove_tags=remove_tags,
             )
@@ -1158,6 +1159,9 @@ class VaultService:
             parsed = self._parse_text(self.vault_path / path, text)
         except ValueError as exc:
             raise InvalidInputError("Patch would create malformed Markdown.") from exc
+        if append is not None and isinstance(record, Note) and isinstance(parsed, Note):
+            # Parse the actual result so Markdown hard breaks and blank lines survive.
+            record.sections = parsed.sections
         if parsed.id != record.id or (not record.id.startswith("external-") and parsed != record):
             raise InvalidInputError("Cannot apply this edit without altering unrelated fields.")
         self._write_object(path, text, original=source)
@@ -1246,13 +1250,17 @@ class VaultService:
                     tmp_path.chmod(target.stat().st_mode & 0o777)
                     self._verify_source(target, original)
                 tmp_path.replace(target)
+                tmp_path = None
         except FileExistsError as exc:
             raise DuplicateObjectError(f"An object already exists at '{relative_path}'.") from exc
         except OSError as exc:
             raise WriteFailedError(f"Could not write object to '{relative_path}'.") from exc
         finally:
             if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    warn("Unable to remove temporary file after writing " + relative_path)
 
     def _write_new_object(self, relative_path: str, payload: str) -> None:
         target = self.vault_path / relative_path
@@ -1264,7 +1272,9 @@ class VaultService:
     def _timestamp(self, value: datetime) -> str:
         return value.isoformat().replace("+00:00", "Z")
 
-    def _normalize_note_metadata_value(self, field_name: str, value: object) -> object:
+    def _normalize_note_metadata_value(
+        self, field_name: str, value: object, *, external: bool
+    ) -> object:
         if field_name == "title":
             if not isinstance(value, str):
                 raise InvalidInputError("title must be a string.")
@@ -1272,7 +1282,7 @@ class VaultService:
         if field_name == "tags":
             if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
                 raise InvalidInputError("tags must be a list of strings.")
-            return normalize_tag_list(value)
+            return normalize_tag_list(value, external=external)
         raise InvalidInputError(f"Unsupported note metadata field '{field_name}'.")
 
     def _apply_tag_deltas(
@@ -1281,6 +1291,7 @@ class VaultService:
         *,
         add_tags: list[str] | None,
         remove_tags: list[str] | None,
+        external: bool = False,
     ) -> list[str]:
         if add_tags is not None and (
             not isinstance(add_tags, list) or any(not isinstance(item, str) for item in add_tags)
@@ -1291,8 +1302,8 @@ class VaultService:
             or any(not isinstance(item, str) for item in remove_tags)
         ):
             raise InvalidInputError("remove_tags must be a list of strings.")
-        normalized_add = normalize_tag_list(add_tags or [])
-        normalized_remove = normalize_tag_list(remove_tags or [])
+        normalized_add = normalize_tag_list(add_tags or [], external=external)
+        normalized_remove = normalize_tag_list(remove_tags or [], external=external)
         remove_keys = {tag.casefold() for tag in normalized_remove}
         next_tags = [tag for tag in current_tags if tag.casefold() not in remove_keys]
         existing_keys = {tag.casefold() for tag in next_tags}
