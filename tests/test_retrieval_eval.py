@@ -57,6 +57,29 @@ class RetrievalEvalTest(unittest.TestCase):
             self.assertGreaterEqual(value, 0.0)
             self.assertLessEqual(value, 1.0)
 
+        # Negative/irrelevant queries must return zero false positives.
+        negative = categories["negative_irrelevant"]
+        self.assertEqual(negative["false_positives"], 0, negative)
+
+        # Semantic-seeded context cases run cleanly under lexical-only fallback.
+        ctx_sem = categories["context_semantic_graph"]
+        self.assertEqual(ctx_sem["must_exclude_violations"], 0, ctx_sem)
+
+    def test_retrieval_eval_runs_with_hash_backend(self) -> None:
+        report = run_retrieval_eval(embedding_backend="hash")
+        self.assertEqual(
+            set(report["categories"].keys()),
+            {
+                "lexical",
+                "context_graph",
+                "semantic_paraphrase",
+                "negative_irrelevant",
+                "context_semantic_graph",
+            },
+        )
+        self.assertGreaterEqual(report["categories"]["lexical"]["recall_at_5"], 0.95)
+        self.assertEqual(report["categories"]["context_graph"]["must_exclude_violations"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

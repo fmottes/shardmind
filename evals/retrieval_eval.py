@@ -6,11 +6,13 @@ import argparse
 import json
 import os
 import tempfile
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
+from shardmind.index.service import SearchMode
 
 DEFAULT_FIXTURE_PATH = Path(__file__).resolve().parent / "fixtures" / "research_corpus.json"
 
@@ -20,13 +22,26 @@ def _compute_case_metrics(
     expected_ids: list[str],
     must_exclude_ids: list[str],
 ) -> dict[str, Any]:
+    if not expected_ids:
+        false_positives = len(ranked_ids)
+        clean = 1.0 if false_positives == 0 else 0.0
+        return {
+            "recall_at_3": clean,
+            "recall_at_5": clean,
+            "recall_at_k": clean,
+            "hit_at_5": clean,
+            "mrr_at_5": clean,
+            "false_positives": false_positives,
+            "must_exclude_violations": [],
+        }
+
     expected_set = set(expected_ids)
     top3 = ranked_ids[:3]
     top5 = ranked_ids[:5]
     hits_at_3 = sum(1 for doc_id in expected_ids if doc_id in top3)
     hits_at_5 = sum(1 for doc_id in expected_ids if doc_id in top5)
     hits_all = sum(1 for doc_id in expected_ids if doc_id in ranked_ids)
-    denom = len(expected_ids) or 1
+    denom = len(expected_ids)
     recall_at_3 = hits_at_3 / denom
     recall_at_5 = hits_at_5 / denom
     recall_at_k = hits_all / denom
@@ -43,6 +58,7 @@ def _compute_case_metrics(
         "recall_at_k": recall_at_k,
         "hit_at_5": hit_at_5,
         "mrr_at_5": mrr_at_5,
+        "false_positives": 0,
         "must_exclude_violations": violations,
     }
 
@@ -57,6 +73,7 @@ def _aggregate(case_results: list[dict[str, Any]]) -> dict[str, Any]:
             "recall_at_k": 0.0,
             "hit_at_5": 0.0,
             "mrr_at_5": 0.0,
+            "false_positives": 0,
             "must_exclude_violations": 0,
         }
     return {
@@ -66,26 +83,44 @@ def _aggregate(case_results: list[dict[str, Any]]) -> dict[str, Any]:
         "recall_at_k": round(sum(c["recall_at_k"] for c in case_results) / count, 4),
         "hit_at_5": round(sum(c["hit_at_5"] for c in case_results) / count, 4),
         "mrr_at_5": round(sum(c["mrr_at_5"] for c in case_results) / count, 4),
+        "false_positives": sum(int(c["false_positives"]) for c in case_results),
         "must_exclude_violations": sum(len(c["must_exclude_violations"]) for c in case_results),
     }
 
 
-def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
+def run_retrieval_eval(
+    fixture_path: Path | None = None,
+    *,
+    embedding_backend: str = "none",
+    embedding_model: str = "",
+    embedding_url: str = "",
+    min_semantic_score: float | None = None,
+    search_mode: SearchMode | None = None,
+) -> dict[str, Any]:
     """Materialize the evaluation fixture into a temp vault and score all cases."""
     path = fixture_path or DEFAULT_FIXTURE_PATH
     fixture = json.loads(path.read_text(encoding="utf-8"))
     objects: list[dict[str, Any]] = fixture["objects"]
     cases: list[dict[str, Any]] = fixture["cases"]
 
+    index_seconds = 0.0
+    query_seconds = 0.0
     with tempfile.TemporaryDirectory() as tempdir:
         root = Path(tempdir)
-        env_patch = {
+        env_patch: dict[str, str] = {
             "SHARDMIND_VAULT_PATH": str(root / "vault"),
             "SHARDMIND_SQLITE_PATH": str(root / "index.sqlite3"),
+            "SHARDMIND_EMBEDDING_BACKEND": embedding_backend,
+            "SHARDMIND_EMBEDDING_MODEL": embedding_model,
+            "SHARDMIND_EMBEDDING_URL": embedding_url,
+            "SHARDMIND_MIN_SEMANTIC_SCORE": (
+                "" if min_semantic_score is None else str(min_semantic_score)
+            ),
         }
         with patch.dict(os.environ, env_patch, clear=False):
             runtime = build_runtime()
             try:
+                t_index_start = time.perf_counter()
                 key_to_id: dict[str, str] = {}
                 id_to_key: dict[str, str] = {}
                 for obj in objects:
@@ -116,7 +151,9 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
                     doc_id = str(result["id"])
                     key_to_id[obj["key"]] = doc_id
                     id_to_key[doc_id] = obj["key"]
+                index_seconds = time.perf_counter() - t_index_start
 
+                t_query_start = time.perf_counter()
                 case_results: list[dict[str, Any]] = []
                 for case in cases:
                     tool = case["tool"]
@@ -127,6 +164,7 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
                             path_scope=case.get("path_scope"),
                             top_k=case.get("top_k", 5),
                             tags=case.get("tags"),
+                            search_mode=search_mode,
                         )
                         if not resp.get("ok"):
                             raise RuntimeError(f"Search failed for {case['id']}: {resp}")
@@ -145,6 +183,7 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
                             object_types=case.get("object_types"),
                             path_scope=case.get("path_scope"),
                             tags=case.get("tags"),
+                            search_mode=search_mode,
                         )
                         if not resp.get("ok"):
                             raise RuntimeError(f"get_context failed for {case['id']}: {resp}")
@@ -164,6 +203,7 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
                             "tool": tool,
                             "expected_keys": list(case["expected_keys"]),
                             "returned_keys": [id_to_key.get(i, i) for i in ranked_ids],
+                            "false_positives": metrics["false_positives"],
                             "must_exclude_violations": [
                                 id_to_key.get(i, i) for i in metrics["must_exclude_violations"]
                             ],
@@ -174,6 +214,7 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
                             "mrr_at_5": metrics["mrr_at_5"],
                         }
                     )
+                query_seconds = time.perf_counter() - t_query_start
             finally:
                 runtime.close()
 
@@ -182,6 +223,12 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
         by_category.setdefault(item["category"], []).append(item)
 
     return {
+        "embedding_backend": embedding_backend,
+        "embedding_model": embedding_model,
+        "min_semantic_score": min_semantic_score,
+        "search_mode": search_mode or "hybrid",
+        "index_seconds": round(index_seconds, 4),
+        "query_seconds": round(query_seconds, 4),
         "overall": _aggregate(case_results),
         "categories": {cat: _aggregate(items) for cat, items in sorted(by_category.items())},
         "cases": case_results,
@@ -190,21 +237,30 @@ def run_retrieval_eval(fixture_path: Path | None = None) -> dict[str, Any]:
 
 def _format_table(report: dict[str, Any], *, verbose: bool) -> str:
     lines = [
-        "| Category | Cases | Recall@3 | Recall@5 | Recall@K | Hit@5 | MRR@5 | Excl. Violations |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        (
+            f"Backend: {report['embedding_backend']} "
+            f"| Model: {report['embedding_model'] or 'default'} "
+            f"| Mode: {report['search_mode']} "
+            f"| Index: {report['index_seconds']:.3f}s "
+            f"| Queries: {report['query_seconds']:.3f}s"
+        ),
+        "",
+        "| Category | Cases | Recall@3 | Recall@5 | Recall@K | Hit@5 | MRR@5 | FP | Excl. |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for category, stats in report["categories"].items():
         lines.append(
             f"| {category} | {stats['count']} | {stats['recall_at_3']:.3f} "
             f"| {stats['recall_at_5']:.3f} | {stats['recall_at_k']:.3f} | {stats['hit_at_5']:.3f} "
-            f"| {stats['mrr_at_5']:.3f} | {stats['must_exclude_violations']} |"
+            f"| {stats['mrr_at_5']:.3f} | {stats['false_positives']} "
+            f"| {stats['must_exclude_violations']} |"
         )
     overall = report["overall"]
     lines.append(
         f"| **overall** | {overall['count']} | {overall['recall_at_3']:.3f} "
         f"| {overall['recall_at_5']:.3f} | {overall['recall_at_k']:.3f} "
-        f"| {overall['hit_at_5']:.3f} "
-        f"| {overall['mrr_at_5']:.3f} | {overall['must_exclude_violations']} |"
+        f"| {overall['hit_at_5']:.3f} | {overall['mrr_at_5']:.3f} "
+        f"| {overall['false_positives']} | {overall['must_exclude_violations']} |"
     )
     if verbose:
         lines.append("")
@@ -212,6 +268,8 @@ def _format_table(report: dict[str, Any], *, verbose: bool) -> str:
         for case in report["cases"]:
             if case["must_exclude_violations"]:
                 status = "EXCL_FAIL"
+            elif case["false_positives"] > 0:
+                status = "FP_FAIL"
             elif case["recall_at_5"] == 1.0:
                 status = "OK"
             elif case["recall_at_k"] == 1.0:
@@ -221,7 +279,7 @@ def _format_table(report: dict[str, Any], *, verbose: bool) -> str:
             lines.append(
                 f"- [{status}] {case['category']}/{case['id']} "
                 f"(R@5={case['recall_at_5']:.2f}, R@K={case['recall_at_k']:.2f}, "
-                f"MRR@5={case['mrr_at_5']:.2f}) "
+                f"MRR@5={case['mrr_at_5']:.2f}, FP={case['false_positives']}) "
                 f"expected={case['expected_keys']} got={case['returned_keys']}"
             )
     return "\n".join(lines)
@@ -230,11 +288,28 @@ def _format_table(report: dict[str, Any], *, verbose: bool) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run ShardMind offline retrieval eval.")
     parser.add_argument("--fixture", type=Path, default=DEFAULT_FIXTURE_PATH)
+    parser.add_argument("--backend", default="none")
+    parser.add_argument("--model", default="")
+    parser.add_argument("--url", default="")
+    parser.add_argument("--min-semantic-score", type=float, default=None)
+    parser.add_argument(
+        "--search-mode",
+        choices=("hybrid", "lexical", "semantic"),
+        default=None,
+    )
     parser.add_argument("--verbose", action="store_true")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    report = run_retrieval_eval(args.fixture)
+    mode: Literal["hybrid", "lexical", "semantic"] | None = args.search_mode
+    report = run_retrieval_eval(
+        args.fixture,
+        embedding_backend=args.backend,
+        embedding_model=args.model,
+        embedding_url=args.url,
+        min_semantic_score=args.min_semantic_score,
+        search_mode=mode,
+    )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:

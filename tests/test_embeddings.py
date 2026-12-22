@@ -124,12 +124,12 @@ class VectorUtilsTest(unittest.TestCase):
 
     def test_default_min_semantic_score_by_model(self) -> None:
         self.assertEqual(default_min_semantic_score("hash-v1", "hash"), 0.15)
-        self.assertEqual(default_min_semantic_score("BAAI/bge-small-en-v1.5", "fastembed"), 0.58)
+        self.assertEqual(default_min_semantic_score("BAAI/bge-small-en-v1.5", "fastembed"), 0.62)
         self.assertEqual(
-            default_min_semantic_score("nomic-ai/nomic-embed-text-v1.5", "fastembed"), 0.50
+            default_min_semantic_score("nomic-ai/nomic-embed-text-v1.5", "fastembed"), 0.54
         )
         self.assertEqual(
-            default_min_semantic_score("Qwen/Qwen3-Embedding-0.6B-Q", "fastembed"), 0.42
+            default_min_semantic_score("Qwen/Qwen3-Embedding-0.6B-Q", "fastembed"), 0.40
         )
         self.assertEqual(default_min_semantic_score("google/embeddinggemma-2", "fastembed"), 0.42)
         self.assertEqual(default_min_semantic_score("custom-model", "openai-compat"), 0.45)

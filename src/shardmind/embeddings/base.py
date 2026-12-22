@@ -107,11 +107,11 @@ def default_min_semantic_score(model_id: str, backend_name: str) -> float:
         return 0.15
     lowered = model_id.lower()
     if "bge-" in lowered:
-        return 0.58
+        return 0.62
     if "nomic-embed" in lowered:
-        return 0.50
+        return 0.54
     if "qwen3-embedding" in lowered:
-        return 0.42
+        return 0.40
     if "embeddinggemma" in lowered:
         return 0.42
     return 0.45

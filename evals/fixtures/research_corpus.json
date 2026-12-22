@@ -525,6 +525,78 @@
       "query": "high-level thematic synthesis across an entire document collection",
       "top_k": 5,
       "expected_keys": ["paper_graphrag"]
+    },
+    {
+      "id": "neg_sourdough_baking",
+      "category": "negative_irrelevant",
+      "tool": "search",
+      "query": "sourdough bread fermentation baking temperature",
+      "top_k": 5,
+      "expected_keys": []
+    },
+    {
+      "id": "neg_cathedral_masonry",
+      "category": "negative_irrelevant",
+      "tool": "search",
+      "query": "medieval European cathedral flying buttress masonry",
+      "top_k": 5,
+      "expected_keys": []
+    },
+    {
+      "id": "neg_gibberish_tokens",
+      "category": "negative_irrelevant",
+      "tool": "search",
+      "query": "xyzzy florb quux plugh",
+      "top_k": 5,
+      "expected_keys": []
+    },
+    {
+      "id": "neg_tax_depreciation",
+      "category": "negative_irrelevant",
+      "tool": "search",
+      "query": "quarterly tax depreciation schedule for commercial real estate",
+      "top_k": 5,
+      "expected_keys": []
+    },
+    {
+      "id": "ctx_sem_kv_eviction",
+      "category": "context_semantic_graph",
+      "tool": "get_context",
+      "query": "shrinking decoder memory footprint for long sequences",
+      "max_objects": 6,
+      "max_hops": 2,
+      "expected_keys": ["paper_h2o", "paper_streamingllm", "paper_snapvk", "note_kv_budget"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_sem_sae_interp",
+      "category": "context_semantic_graph",
+      "tool": "get_context",
+      "query": "decomposing superposed neural activations into interpretable directions",
+      "max_objects": 6,
+      "max_hops": 2,
+      "expected_keys": ["paper_sae_monosemantic", "paper_scaling_monosemantic", "note_sae_experiments"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_sem_step_grading",
+      "category": "context_semantic_graph",
+      "tool": "get_context",
+      "query": "catching intermediate math derivation mistakes step grading",
+      "max_objects": 4,
+      "max_hops": 2,
+      "expected_keys": ["paper_lets_verify", "note_verifier_notes", "paper_compute_optimal"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
+    },
+    {
+      "id": "ctx_sem_agent_memory",
+      "category": "context_semantic_graph",
+      "tool": "get_context",
+      "query": "autonomous assistant external knowledge persistence across chats",
+      "max_objects": 6,
+      "max_hops": 2,
+      "expected_keys": ["paper_memgpt", "paper_hipporag", "paper_graphrag"],
+      "must_exclude_keys": ["note_moc_leaf_1", "note_moc_leaf_2"]
     }
   ]
 }
