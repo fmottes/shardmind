@@ -17,7 +17,7 @@ from shardmind.models import (
     titled_fields,
 )
 from shardmind.vault.service import VaultService
-from shardmind.vault.writes import collect_warnings, revision
+from shardmind.vault.writes import collect_warnings
 
 Revision = Annotated[
     str | None,
@@ -605,13 +605,14 @@ class KnowledgeTools:
                 raise InvalidInputError("Provide exactly one of 'id' or 'relative_path'.")
             if id is not None:
                 self._require_non_empty_string(id, "id")
-                record, path = self.vault.read_object(id)
             else:
                 assert relative_path is not None
                 self._require_non_empty_string(relative_path, "relative_path")
-                record, path = self.vault.read_object_by_path(relative_path)
+            record, path, current_revision = self.vault.read_snapshot(
+                object_id=id, relative_path=relative_path
+            )
             result = record.to_document(path)
-            result["revision"] = revision(self.vault.source_text(record, path))
+            result["revision"] = current_revision
             return {"ok": True, "result": result}
 
         return self._execute_tool("shardmind.get_object", run)

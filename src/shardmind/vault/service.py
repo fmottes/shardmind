@@ -454,19 +454,47 @@ class VaultService:
         raise NotFoundError(f"No object found for id '{object_id}'.")
 
     def read_object_by_path(self, relative_path: str) -> tuple[ObjectRecord, str]:
-        normalized = self._normalize_relative_path(relative_path)
-        expected_type = self._classify_relative_path(normalized)
-        if expected_type is None:
-            raise InvalidInputError(
-                "relative_path must stay under notes/, archive/, or library/ "
-                "(with paper cards under library/papers/)."
-            )
-        resolved = self._read_from_relative_path(normalized)
-        if resolved is None:
-            raise NotFoundError(f"No object found at path '{normalized}'.")
-        record, rel_path = resolved
-        self._try_reindex_if_available(record, rel_path)
-        return record, rel_path
+        record, path, _ = self.read_snapshot(relative_path=relative_path)
+        return record, path
+
+    def read_snapshot(
+        self, *, object_id: str | None = None, relative_path: str | None = None
+    ) -> tuple[ObjectRecord, str, str]:
+        """Read the document and revision from the same bytes, avoiding writes on fresh hits."""
+        path: str | None
+        if relative_path is not None:
+            path = self._normalize_relative_path(relative_path)
+            if self._classify_relative_path(path) is None:
+                raise InvalidInputError("Path must be under notes/, archive/, or library/.")
+        else:
+            assert object_id is not None
+            path = self.index.get_path(object_id) if self.index else None
+        if path is not None:
+            target = self.vault_path / path
+            self._ensure_within_vault(target, path)
+            try:
+                with target.open("rb") as handle:
+                    stat = os.fstat(handle.fileno())
+                    text = handle.read().decode("utf-8")
+                record = self._parse_text(target, text)
+            except (OSError, ValueError):
+                if object_id is None:
+                    raise NotFoundError(f"No object found at path '{path}'.") from None
+            else:
+                if object_id is None or object_id == record.id:
+                    if self.index and self.index.get_document_stat(record.id) != (
+                        path,
+                        stat.st_mtime_ns,
+                        stat.st_size,
+                    ):
+                        self._try_reindex_if_available(
+                            record, path, mtime_ns=stat.st_mtime_ns, size=stat.st_size
+                        )
+                    return record, path, revision(text)
+        # Only missing or moved IDs require the full reconciliation path.
+        assert object_id is not None
+        record, path = self.read_object(object_id)
+        return record, path, revision(self.source_text(record, path))
 
     def read_verified_path(self, relative_path: str) -> tuple[ObjectRecord, str] | None:
         """Read an object directly from a vault-relative path with symlink checks."""
@@ -1102,14 +1130,29 @@ class VaultService:
         if "\0" in payload:
             raise ValueError("Binary file.")
         raw, body = split_document(payload)
+        # Never turn a damaged managed header into a new, writable external note.
+        header = raw if raw is not None else ""
+        if raw is None and payload.removeprefix("\ufeff").startswith("---"):
+            header = payload[:2048]
+        identity_marker = re.search(
+            r"""(?m)^[ \t]*["']?id["']?[ \t]*:[ \t]*["']?(?:note|paper)-[\w.-]+""", header
+        )
         try:
-            values = parse_frontmatter(raw) if raw else {}
+            values = parse_frontmatter(raw, tolerate_legacy_quotes=False) if raw else {}
         except ValueError:
+            if identity_marker or ("provenance:" in header and "created_at:" in header):
+                raise
             values = {}
         object_id = str(values.get("id", ""))
-        if values.get("type") in ("note", "paper-card") and re.fullmatch(
-            r"(note|paper)-[0-9a-f]{32}", object_id
-        ):
+        typed = values.get("type") in ("note", "paper-card")
+        canonical = re.fullmatch(r"(note|paper)-[0-9a-f]{32}", object_id)
+        # Recognize historical prefixed IDs only in the protected paper subtree
+        # or with the managed frontmatter, never an arbitrary third-party ID.
+        legacy = re.fullmatch(r"(note|paper)-[\w.-]+", object_id) and (
+            expected_type == "paper-card"
+            or {"created_at", "updated_at", "provenance"} <= values.keys()
+        )
+        if typed and (canonical or legacy):
             record = object_from_parts(values, body.replace("\r\n", "\n").replace("\r", "\n"))
             prefix = "paper-" if expected_type == "paper-card" else "note-"
             if record.type != expected_type or not record.id.startswith(prefix):
@@ -1121,12 +1164,18 @@ class VaultService:
             ):
                 raise ValueError("Invalid publication year.")
             return record
+        if (
+            canonical
+            or (raw is None and identity_marker)
+            or ("provenance" in values and "created_at" in values and (typed or identity_marker))
+        ):
+            raise ValueError("Incomplete managed frontmatter.")
         if expected_type == "paper-card":
             raise ValueError("Only paper cards are supported in library/papers.")
         relative_path = path.relative_to(self.vault_path).as_posix()
         return read_external(
-            payload,
-            external_id(self.vault_path, relative_path),
+            body,
+            external_id(self._resolved_vault_path, relative_path),
             path.stem,
             self._timestamp(datetime.fromtimestamp(path.stat().st_mtime, UTC)),
             values,

@@ -182,7 +182,7 @@ class CLITest(unittest.TestCase):
         duplicate_path = self.root / "vault" / "library" / "papers" / "duplicate-card.md"
         duplicate_text = (
             original_path.read_text(encoding="utf-8")
-            .replace(created["result"]["id"], "paper-" + "d" * 32)
+            .replace(created["result"]["id"], "paper-dup2026cite-0001")
             .replace("Original Card", "Duplicate Card")
         )
         duplicate_path.write_text(duplicate_text, encoding="utf-8")

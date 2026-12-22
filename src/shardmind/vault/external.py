@@ -7,7 +7,7 @@ from pathlib import Path
 from uuid import NAMESPACE_URL, uuid5
 
 from shardmind.models import Note, NoteSections
-from shardmind.vault.markdown import split_document
+from shardmind.vault.markdown import heading_spans
 
 
 def identity_path(relative_path: str) -> str:
@@ -15,12 +15,12 @@ def identity_path(relative_path: str) -> str:
     return f"system/external-ids/{key}"
 
 
-def external_id(vault: Path, relative_path: str) -> str:
+def external_id(resolved_vault: Path, relative_path: str) -> str:
     # The default needs no writes on discovery. Only explicit moves and deletes
     # need overrides, which survive deletion of the derived SQLite database.
     marker = identity_path(relative_path)
-    path = vault / marker
-    if path.resolve() != vault.resolve() / marker:
+    path = resolved_vault / marker
+    if path.resolve() != resolved_vault / marker:
         raise ValueError("Unsafe external identity path.")
     try:
         value = path.read_text(encoding="ascii").strip()
@@ -32,18 +32,24 @@ def external_id(vault: Path, relative_path: str) -> str:
 
 
 def read_external(
-    text: str, object_id: str, stem: str, modified: str, values: dict[str, object]
+    body: str, object_id: str, stem: str, modified: str, values: dict[str, object]
 ) -> Note:
-    _, body = split_document(text)
     tags = values.get("tags")
     if isinstance(tags, str):
         tags = [tags]
-    title = values.get("title")
-    heading = re.search(r"^# +(.+)$", body, re.MULTILINE)
+    clean_tags: dict[str, str] = {}
+    if isinstance(tags, list):
+        for item in tags:
+            if isinstance(item, str) and (tag := item.strip().removeprefix("#").strip()):
+                clean_tags.setdefault(tag.casefold(), tag)
+    value = values.get("title")
+    title = value.strip() if isinstance(value, str) else ""
+    if not title:
+        title = next((label for label, _, _ in heading_spans(body, None) if label), stem)
     return Note(
         id=object_id,
-        title=str(title or (heading[1].strip() if heading else stem)),
-        tags=[str(tag).removeprefix("#") for tag in tags if tag] if isinstance(tags, list) else [],
+        title=title,
+        tags=list(clean_tags.values()),
         updated_at=modified,
         sections=NoteSections(content=body),
     )

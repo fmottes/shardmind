@@ -86,7 +86,11 @@ def patch_document(
     }
     external = record.id.startswith("external-")
     if not external:
-        if isinstance(record, Note) and not re.match(r"\A(?:\r?\n)*# Content(?:\r?\n|\Z)", body):
+        if (
+            isinstance(record, Note)
+            and (append is not None or "sections.content" in fields)
+            and not re.match(r"\A(?:\r?\n)*# Content(?:\r?\n|\Z)", body)
+        ):
             raise InvalidInputError("Restore the managed note's # Content heading before editing.")
         changes["updated_at"] = record.updated_at
     if changes:

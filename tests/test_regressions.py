@@ -60,6 +60,59 @@ class ReviewTests(unittest.TestCase):
         )
         return r, mock
 
+    def test_reads_use_single_snapshot_without_updating_index(self):
+        note, path = self.r.vault.create_note("body")
+        vault = self.r.vault
+        with (
+            patch.object(vault, "_parse_text", wraps=vault._parse_text) as parse,
+            patch.object(
+                vault, "_try_reindex_if_available", side_effect=AssertionError("unexpected repair")
+            ),
+        ):
+            first = self.t.get_object(note.id)["result"]
+            second = self.t.get_object(relative_path=path)["result"]
+        self.assertEqual(first, second)
+        self.assertEqual(parse.call_count, 2)
+
+    def test_broken_managed_yaml_is_skipped_and_recovers(self):
+        note, path = self.r.vault.create_note("original")
+        original = (self.v / path).read_text()
+        for damaged in (
+            original.replace("tags: []", "tags: [oops"),
+            original.replace("\n---\n", "\n"),
+        ):
+            (self.v / path).write_text(damaged)
+            self.assertIn(path, self.t.sync_index()["result"]["skipped_paths"])
+            self.assertIn(path, self.t.reindex_all()["result"]["skipped_paths"])
+            self.assertFalse(self.t.get_object(relative_path=path)["ok"])
+        (self.v / path).write_text(original)
+        self.assertEqual(self.t.get_object(relative_path=path)["result"]["id"], note.id)
+
+    def test_legacy_managed_id_kept_with_provenance(self):
+        note, path = self.r.vault.create_note("original")
+        file = self.v / path
+        file.write_text(file.read_text().replace(note.id, "note-legacy"))
+        self.t.sync_index()
+        self.assertEqual(self.t.get_object("note-legacy")["result"]["path"], path)
+
+    def test_external_title_skips_fences_and_handles_non_scalar_yaml(self):
+        path = "notes/plain.md"
+        (self.v / path).write_text(
+            '---\ntitle: [A, B]\ntags: ["#ML", "ml", " spaced ", " "]\n---\n'
+            "~~~~sh\n# install dependencies\n~~~~\n# Project\n"
+        )
+        result = self.t.get_object(relative_path=path)["result"]
+        self.assertEqual(result["note_title"], "Project")
+        self.assertEqual(result["frontmatter"]["tags"], ["ML", "spaced"])
+
+    def test_managed_metadata_patch_does_not_require_body_heading(self):
+        note, path = self.r.vault.create_note("body")
+        file = self.v / path
+        file.write_text(file.read_text().replace("# Content", "# Custom"))
+        self.assertTrue(self.t.edit_note(note.id, add_tags=["ml"])["ok"])
+        self.assertIn("# Custom\n\nbody", file.read_text())
+        self.assertFalse(self.t.edit_note(note.id, sections={"content": "new"})["ok"])
+
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
         with closing(sqlite3.connect(db)) as con:
