@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -433,6 +434,15 @@ def backfill_embeddings(
     return report
 
 
+def has_embeddings_for_model(connection: sqlite3.Connection, model_id: str) -> bool:
+    """Return True if at least one embedding row exists for model_id."""
+    row = connection.execute(
+        "SELECT 1 FROM embeddings WHERE model_id = ? LIMIT 1",
+        (model_id,),
+    ).fetchone()
+    return row is not None
+
+
 def _score_blobs_against_query(
     blobs: Sequence[bytes],
     query_vector: Sequence[float],
@@ -514,7 +524,7 @@ def search_vectors(
 
     per_doc_hits: dict[str, list[tuple[float, sqlite3.Row]]] = {}
     for row, score in zip(valid_rows, scores, strict=True):
-        if score < min_score:
+        if not math.isfinite(score) or score < min_score:
             continue
         doc_id = str(row["id"])
         per_doc_hits.setdefault(doc_id, []).append((score, row))

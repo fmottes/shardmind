@@ -46,6 +46,7 @@ from shardmind.index.vectors import (
     EmbeddingChunkSpec,
     EmbeddingSyncReport,
     build_embedding_chunks,
+    has_embeddings_for_model,
     prune_stale_embeddings,
     search_vectors,
     sync_document_embeddings,
@@ -76,7 +77,7 @@ class IndexService:
         self.sqlite_path.parent.mkdir(parents=True, exist_ok=True)
         self.embedding_provider = embedding_provider
         self.min_semantic_score = min_semantic_score
-        self._query_vector_cache: OrderedDict[tuple[str, str], list[float]] = OrderedDict()
+        self._query_vector_cache: OrderedDict[tuple[int, str, str], list[float]] = OrderedDict()
         self.needs_rebuild: bool = False
         self.connection: sqlite3.Connection | None = self._connect()
         self._initialize()
@@ -467,7 +468,7 @@ class IndexService:
     def _embed_query_cached(self, query: str) -> list[float]:
         if self.embedding_provider is None:
             raise EmbeddingUnavailableError("Embedding provider is not configured.")
-        cache_key = (self.embedding_provider.model_id, query)
+        cache_key = (id(self.embedding_provider), self.embedding_provider.model_id, query)
         cached = self._query_vector_cache.get(cache_key)
         if cached is not None:
             self._query_vector_cache.move_to_end(cache_key)
@@ -517,11 +518,13 @@ class IndexService:
                     "Semantic search requires an active embedding backend "
                     "(set SHARDMIND_EMBEDDING_BACKEND)."
                 )
+            if not query.strip():
+                return [], "semantic"
             try:
                 query_vector = self._embed_query_cached(query)
             except EmbeddingError as exc:
                 raise EmbeddingsUnavailableError(f"Semantic search unavailable: {exc}") from exc
-            candidate_k = min(500, max(50, top_k + offset))
+            candidate_k = max(50, top_k + offset)
             sem_hits = search_vectors(
                 connection,
                 query_vector,
@@ -554,7 +557,26 @@ class IndexService:
             )
             return results, "lexical"
 
-        candidate_k = min(500, max(50, (top_k + offset) * 3))
+        if not query.strip():
+            return [], "hybrid"
+
+        if not has_embeddings_for_model(connection, self.embedding_provider.model_id):
+            results = search_documents(
+                connection,
+                query,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=top_k,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                offset=offset,
+            )
+            return results, "lexical"
+
+        candidate_k = max(top_k + offset, min(500, (top_k + offset) * 3))
         lexical_hits = search_documents(
             connection,
             query,

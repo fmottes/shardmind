@@ -40,7 +40,8 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.command == "reindex-all":
             records, skipped_paths = runtime.vault.list_indexable_objects_with_stats()
-            duplicate_paths = runtime.index.rebuild(records)
+            duplicate_paths = runtime.index.rebuild(records, embed=False)
+            embed_report = runtime.index.backfill_embeddings()
             print(len(records) - len(duplicate_paths))
             if skipped_paths:
                 print(
@@ -51,6 +52,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(
                     f"Skipped {len(duplicate_paths)} duplicate file(s): "
                     f"{', '.join(duplicate_paths)}",
+                    file=sys.stderr,
+                )
+            if embed_report.embedding_errors:
+                print(
+                    f"Embedding backfill encountered {embed_report.embedding_errors} error(s) "
+                    f"({embed_report.embedding_backend}/{embed_report.embedding_model}).",
                     file=sys.stderr,
                 )
             return 0

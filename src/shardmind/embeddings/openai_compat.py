@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 from typing import Any
@@ -15,6 +17,9 @@ def _normalize_embeddings_endpoint(base_url: str) -> str:
     cleaned = base_url.strip().rstrip("/")
     if not cleaned:
         raise ValueError("base_url must not be empty.")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError("base_url must be a valid http:// or https:// URL.")
     if cleaned.endswith("/embeddings"):
         return cleaned
     return f"{cleaned}/embeddings"
@@ -40,8 +45,8 @@ class OpenAICompatEmbeddingProvider:
             raise ValueError("model must not be empty.")
         if batch_size <= 0:
             raise ValueError("batch_size must be positive.")
-        if timeout_seconds <= 0:
-            raise ValueError("timeout_seconds must be positive.")
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite positive number.")
         if dimensions is not None and dimensions <= 0:
             raise ValueError("dimensions must be positive when provided.")
         self._endpoint = _normalize_embeddings_endpoint(base_url)
@@ -125,18 +130,28 @@ class OpenAICompatEmbeddingProvider:
             )
 
         indexed_items: list[tuple[int, Sequence[Any]]] = []
+        seen_indices: set[int] = set()
         for fallback_idx, item in enumerate(data):
             if not isinstance(item, dict) or not isinstance(item.get("embedding"), list):
                 raise EmbeddingError("Embedding response item missing 'embedding' list.")
             raw_index = item.get("index", fallback_idx)
             if isinstance(raw_index, bool) or not isinstance(raw_index, int):
                 raise EmbeddingError("Embedding response item has invalid 'index'.")
+            if not 0 <= raw_index < len(batch):
+                raise EmbeddingError(
+                    f"Embedding response index {raw_index} out of range for batch of {len(batch)}."
+                )
+            if raw_index in seen_indices:
+                raise EmbeddingError(f"Embedding response contains duplicate index {raw_index}.")
+            seen_indices.add(raw_index)
             indexed_items.append((raw_index, item["embedding"]))
         indexed_items.sort(key=lambda pair: pair[0])
 
         vectors: list[list[float]] = []
         expected_dims: int | None = self._requested_dimensions
         for _, raw_vector in indexed_items:
+            if any(isinstance(val, bool) for val in raw_vector):
+                raise EmbeddingError("Embedding vector contains boolean values.")
             try:
                 normalized = normalize_vector([float(val) for val in raw_vector])
             except (TypeError, ValueError) as exc:

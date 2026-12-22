@@ -98,6 +98,8 @@ class VectorUtilsTest(unittest.TestCase):
             normalize_vector([1.0, float("nan")])
         with self.assertRaises(EmbeddingError):
             normalize_vector([float("inf"), 0.0])
+        with self.assertRaises(EmbeddingError):
+            normalize_vector([True, False])  # type: ignore[list-item]
 
     def test_dot_product_rejects_length_mismatch(self) -> None:
         with self.assertRaises(EmbeddingError):
@@ -231,6 +233,39 @@ class OpenAICompatEmbeddingProviderTest(unittest.TestCase):
         with patch("urllib.request.urlopen", return_value=_FakeHTTPResponse(b"not-json")):
             with self.assertRaises(EmbeddingError):
                 provider.embed_query("hello")
+
+    def test_rejects_non_http_url_and_invalid_response_indices_or_bools(self) -> None:
+        with self.assertRaises(ValueError):
+            OpenAICompatEmbeddingProvider("file:///etc/passwd", "test-model")
+        with self.assertRaises(ValueError):
+            OpenAICompatEmbeddingProvider(
+                "http://127.0.0.1:11434/v1",
+                "test-model",
+                timeout_seconds=float("nan"),
+            )
+
+        provider = OpenAICompatEmbeddingProvider("http://127.0.0.1:11434/v1", "test-model")
+        bad_payloads = [
+            {"data": [{"index": 1, "embedding": [1.0, 0.0]}]},
+            {
+                "data": [
+                    {"index": 0, "embedding": [1.0, 0.0]},
+                    {"index": 0, "embedding": [0.0, 1.0]},
+                ]
+            },
+            {"data": [{"index": 0, "embedding": [True, 0.0]}]},
+        ]
+        for payload in bad_payloads:
+            batch = ["a"] if len(payload["data"]) == 1 else ["a", "b"]
+            with (
+                self.subTest(payload=payload),
+                patch(
+                    "urllib.request.urlopen",
+                    return_value=_FakeHTTPResponse(json.dumps(payload).encode("utf-8")),
+                ),
+                self.assertRaises(EmbeddingError),
+            ):
+                provider.embed_documents(batch)
 
 
 class FastEmbedEmbeddingProviderTest(unittest.TestCase):
@@ -370,6 +405,50 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 provider.close()
                 self.assertFalse(provider.is_loaded)
 
+    def test_rejects_non_finite_idle_timeout_and_unregisters_atexit(self) -> None:
+        for bad_timeout in (float("nan"), float("inf")):
+            with self.subTest(idle_unload_seconds=bad_timeout):
+                with self.assertRaises(ValueError):
+                    FastEmbedEmbeddingProvider(
+                        model_name="fake/model",
+                        idle_unload_seconds=bad_timeout,
+                    )
+
+        with (
+            patch("atexit.register") as mock_reg,
+            patch("atexit.unregister") as mock_unreg,
+        ):
+            provider = FastEmbedEmbeddingProvider(model_name="fake/model", idle_unload_seconds=0.0)
+            self.assertEqual(mock_reg.call_count, 1)
+            provider.close()
+            mock_unreg.assert_called_once_with(mock_reg.call_args[0][0])
+
+    def test_isolated_worker_is_loaded_stays_false_on_model_load_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            stub_dir = Path(tempdir)
+            (stub_dir / "fastembed.py").write_text(
+                "class TextEmbedding:\n"
+                "    def __init__(self, model_name, cache_dir=None):\n"
+                "        raise RuntimeError('model download failed')\n",
+                encoding="utf-8",
+            )
+            existing_pp = os.environ.get("PYTHONPATH", "")
+            new_pp = f"{stub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(stub_dir)
+            with (
+                patch.dict("os.environ", {"PYTHONPATH": new_pp}, clear=False),
+                patch("importlib.util.find_spec", return_value=object()),
+            ):
+                provider = FastEmbedEmbeddingProvider(
+                    model_name="fake/broken",
+                    idle_unload_seconds=60.0,
+                    isolate_process=True,
+                )
+                self.addCleanup(provider.close)
+                with self.assertRaises(EmbeddingError):
+                    provider.embed_query("hello")
+                self.assertFalse(provider.is_loaded)
+                provider.close()
+
 
 class SettingsAndFactoryTest(unittest.TestCase):
     def test_settings_defaults_and_overrides(self) -> None:
@@ -402,8 +481,12 @@ class SettingsAndFactoryTest(unittest.TestCase):
         for key, bad_val in (
             ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "-1"),
             ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "abc"),
+            ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "nan"),
+            ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "inf"),
             ("SHARDMIND_EMBEDDING_DIMENSIONS", "0"),
             ("SHARDMIND_MIN_SEMANTIC_SCORE", "1.5"),
+            ("SHARDMIND_MIN_SEMANTIC_SCORE", "nan"),
+            ("SHARDMIND_MIN_SEMANTIC_SCORE", "inf"),
         ):
             with self.subTest(key=key, value=bad_val):
                 with patch.dict("os.environ", {key: bad_val}, clear=True):

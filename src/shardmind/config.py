@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import platform
 from dataclasses import dataclass
@@ -64,8 +65,8 @@ def _parse_non_negative_float(name: str, raw: str, default: float) -> float:
         value = float(cleaned)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number, got {raw!r}.") from exc
-    if value < 0:
-        raise ValueError(f"{name} must be >= 0, got {value}.")
+    if not math.isfinite(value) or value < 0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value}.")
     return value
 
 
@@ -90,8 +91,8 @@ def _parse_optional_score(name: str, raw: str) -> float | None:
         value = float(cleaned)
     except ValueError as exc:
         raise ValueError(f"{name} must be a number between -1.0 and 1.0, got {raw!r}.") from exc
-    if not -1.0 <= value <= 1.0:
-        raise ValueError(f"{name} must be between -1.0 and 1.0, got {value}.")
+    if not math.isfinite(value) or not -1.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be a finite number between -1.0 and 1.0, got {value}.")
     return value
 
 

@@ -44,6 +44,8 @@ def normalize_vector(values: Sequence[float]) -> list[float]:
         raise EmbeddingError("Embedding vector must not be empty.")
     floats: list[float] = []
     for value in values:
+        if isinstance(value, bool):
+            raise EmbeddingError("Embedding vector contains boolean values.")
         item = float(value)
         if not math.isfinite(item):
             raise EmbeddingError("Embedding vector contains non-finite values.")

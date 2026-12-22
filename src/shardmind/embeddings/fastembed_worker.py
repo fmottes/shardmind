@@ -88,6 +88,18 @@ def main(argv: list[str] | None = None) -> int:
                     {"ok": False, "error_type": "error", "message": "'texts' must be a list."},
                 )
                 continue
+            if dimensions is not None and (
+                isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0
+            ):
+                _write_frame(
+                    protocol_out,
+                    {
+                        "ok": False,
+                        "error_type": "error",
+                        "message": "'dimensions' must be a positive integer or null.",
+                    },
+                )
+                continue
             if not texts:
                 _write_frame(
                     protocol_out,

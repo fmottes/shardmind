@@ -7,6 +7,7 @@ import base64
 import gc
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 import threading
@@ -57,8 +58,8 @@ class FastEmbedEmbeddingProvider:
         clean_model = model_name.strip()
         if not clean_model:
             raise ValueError("model_name must not be empty.")
-        if idle_unload_seconds < 0:
-            raise ValueError("idle_unload_seconds must be >= 0.")
+        if not math.isfinite(idle_unload_seconds) or idle_unload_seconds < 0:
+            raise ValueError("idle_unload_seconds must be a finite number >= 0.")
         if dimensions is not None and dimensions <= 0:
             raise ValueError("dimensions must be positive when provided.")
         default_q, default_d = default_model_prefixes(clean_model)
@@ -74,11 +75,18 @@ class FastEmbedEmbeddingProvider:
         )
         self._model: Any = None
         self._worker: subprocess.Popen[str] | None = None
+        self._worker_model_loaded = False
         self._lock = threading.RLock()
         self._unload_timer: threading.Timer | None = None
         self._last_used = 0.0
         self._closed = False
-        atexit.register(_cleanup_provider, weakref.ref(self))
+        self_ref = weakref.ref(self)
+
+        def _on_exit() -> None:
+            _cleanup_provider(self_ref)
+
+        self._atexit_cb = _on_exit
+        atexit.register(self._atexit_cb)
 
     @property
     def backend_name(self) -> str:
@@ -106,7 +114,11 @@ class FastEmbedEmbeddingProvider:
     def is_loaded(self) -> bool:
         with self._lock:
             if self._isolate_process:
-                return self._worker is not None and self._worker.poll() is None
+                return (
+                    self._worker is not None
+                    and self._worker.poll() is None
+                    and self._worker_model_loaded
+                )
             return self._model is not None
 
     def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
@@ -138,6 +150,7 @@ class FastEmbedEmbeddingProvider:
             self._closed = True
             self._cancel_timer_locked()
             self._release_locked()
+        atexit.unregister(self._atexit_cb)
 
     def _embed_texts(self, texts: list[str], *, label: str) -> list[list[float]]:
         with self._lock:
@@ -194,13 +207,16 @@ class FastEmbedEmbeddingProvider:
         if not payload.get("ok"):
             message = str(payload.get("message") or "FastEmbed worker error.")
             if payload.get("error_type") == "unavailable":
+                self._terminate_worker_locked()
                 raise EmbeddingUnavailableError(message)
             raise EmbeddingError(message)
         count = payload.get("count")
         dims = payload.get("dims")
         encoded = payload.get("vectors_b64")
         if (
-            not isinstance(count, int)
+            isinstance(count, bool)
+            or not isinstance(count, int)
+            or isinstance(dims, bool)
             or not isinstance(dims, int)
             or not isinstance(encoded, str)
             or count != len(texts)
@@ -218,6 +234,7 @@ class FastEmbedEmbeddingProvider:
             list(unpack_vector(raw_bytes[idx * chunk_bytes : (idx + 1) * chunk_bytes], dims))
             for idx in range(count)
         ]
+        self._worker_model_loaded = True
         self._detected_dimensions = dims
         return vectors
 
@@ -282,6 +299,7 @@ class FastEmbedEmbeddingProvider:
     def _terminate_worker_locked(self) -> None:
         worker = self._worker
         self._worker = None
+        self._worker_model_loaded = False
         if worker is None:
             return
         if worker.poll() is None and worker.stdin is not None:

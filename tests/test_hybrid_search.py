@@ -269,6 +269,40 @@ class HybridSearchIntegrationTest(unittest.TestCase):
         self.assertFalse(ctx_err["ok"])
         self.assertEqual(ctx_err["error"]["code"], "EMBEDDINGS_UNAVAILABLE")
 
+    def test_hybrid_search_skips_embed_when_model_has_no_embeddings(self) -> None:
+        note = self.runtime.tools.create_note(
+            title="KV-cache Unembedded",
+            content="KV-cache notes before backfill.",
+        )
+        self.assertTrue(note["ok"])
+        conn = self.runtime.index.connection
+        assert conn is not None
+        with conn:
+            conn.execute("DELETE FROM embeddings")
+
+        self.provider.query_calls.clear()
+        res = self.runtime.tools.search(query="KV-cache")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["result"]["search_mode"], "lexical")
+        self.assertEqual([r["id"] for r in res["result"]["results"]], [note["result"]["id"]])
+        self.assertEqual(self.provider.query_calls, [])
+
+    def test_query_vector_cache_separates_provider_instances_with_same_model_id(self) -> None:
+        note = self.runtime.tools.create_note(
+            title="KV-cache Provider Swap",
+            content="KV-cache eviction details.",
+        )
+        self.assertTrue(note["ok"])
+
+        self.provider.query_calls.clear()
+        self.runtime.tools.search(query="shrinking decoder memory")
+        self.assertEqual(self.provider.query_calls, ["shrinking decoder memory"])
+
+        replacement = _SemanticConceptProvider({"kv-cache": [1.0, 0.0, 0.0, 0.0]})
+        self.runtime.index.embedding_provider = replacement
+        self.runtime.tools.search(query="shrinking decoder memory")
+        self.assertEqual(replacement.query_calls, ["shrinking decoder memory"])
+
 
 class DisabledEmbeddingsAndMCPContractTest(unittest.TestCase):
     def setUp(self) -> None:

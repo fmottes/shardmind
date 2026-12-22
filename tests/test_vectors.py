@@ -414,6 +414,33 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
         finally:
             index.close()
 
+    def test_search_vectors_ignores_corrupt_nan_vectors(self) -> None:
+        import struct
+
+        note, _ = self.runtime.vault.create_note(
+            title="Valid Note",
+            content="Sparse memory retrieval notes.",
+        )
+        corrupt_note, _ = self.runtime.vault.create_note(
+            title="Corrupt Vector Note",
+            content="Unrelated filler text.",
+        )
+        conn = self.runtime.index.connection
+        assert conn is not None
+        nan_blob = struct.pack("<128f", *([float("nan")] * 128))
+        with conn:
+            conn.execute(
+                "UPDATE embeddings SET vector = ? WHERE document_id = ? AND model_id = ?",
+                (nan_blob, corrupt_note.id, "model-a"),
+            )
+        hits = search_vectors(
+            conn,
+            self.provider.embed_query("sparse memory retrieval"),
+            "model-a",
+            min_score=0.05,
+        )
+        self.assertEqual([h.id for h in hits], [note.id])
+
 
 if __name__ == "__main__":
     unittest.main()
