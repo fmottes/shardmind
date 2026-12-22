@@ -82,7 +82,8 @@ class RetrievalEvalTest(unittest.TestCase):
         self.assertNotIn("hybrid", report["effective_modes"])
 
     def test_retrieval_eval_runs_with_hash_backend(self) -> None:
-        report = run_retrieval_eval(embedding_backend="hash")
+        with patch.dict("os.environ", {"SHARDMIND_EMBEDDING_TIMEOUT_SECONDS": "invalid"}):
+            report = run_retrieval_eval(embedding_backend="hash")
         self.assertFalse(report["degraded"])
         self.assertGreater(report["effective_modes"]["hybrid"], 0)
         self.assertEqual(

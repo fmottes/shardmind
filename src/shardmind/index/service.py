@@ -218,10 +218,15 @@ class IndexService:
         if not changes and not removed and prior == duplicates:
             return
         with connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
+            prior = {(row[0], row[1]) for row in connection.execute(sql)}
             connection.executemany(
                 "DELETE FROM duplicate_ids WHERE document_id=? AND path=?", prior - duplicates
             )
-            connection.executemany("INSERT INTO duplicate_ids VALUES (?,?)", duplicates - prior)
+            connection.executemany(
+                "INSERT OR IGNORE INTO duplicate_ids VALUES (?,?)", duplicates - prior
+            )
             connection.executemany("DELETE FROM documents WHERE id=?", [(i,) for i in removed])
             # Temporary paths cannot overlap any valid object root. UPDATE preserves
             # vector rows on moves, unlike deleting and reinserting each document.

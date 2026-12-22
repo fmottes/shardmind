@@ -101,7 +101,7 @@ def patch_document(
     if changes:
         header = _patch_header(raw or "", changes, newline, managed=not external)
         if raw is None:
-            if body.startswith("---" + newline):
+            if re.match(r"\A---[ \t]*\r?\n", body):
                 raise InvalidInputError("Cannot safely patch unterminated frontmatter.")
             prefix += "---" + newline + header + "---" + newline
         else:

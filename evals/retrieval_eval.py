@@ -121,6 +121,7 @@ def run_retrieval_eval(
                 "SHARDMIND_EMBEDDING_API_KEY": "",
                 "SHARDMIND_EMBEDDING_CACHE_DIR": "",
                 "SHARDMIND_EMBEDDING_IDLE_SECONDS": "",
+                "SHARDMIND_EMBEDDING_TIMEOUT_SECONDS": "",
                 "SHARDMIND_EMBEDDING_DIMENSIONS": "",
                 "SHARDMIND_MIN_SEMANTIC_SCORE": (
                     "" if min_semantic_score is None else str(min_semantic_score)

@@ -816,3 +816,13 @@ class ReviewTests(unittest.TestCase):
                 tags=None,
             )
         self.assertEqual([h.id for h in hits], ["p-keep", "p-shift"])
+
+    def test_patch_rejects_unterminated_frontmatter_variants(self):
+        from shardmind.errors import InvalidInputError
+        from shardmind.models import Note, NoteSections
+        from shardmind.vault.patches import patch_document
+
+        note = Note(id="external-" + "a" * 32, title="Updated", sections=NoteSections(content="x"))
+        for original in ("---   \nfoo: bar\n", "---\nfoo: bar\r\nbaz\r\n"):
+            with self.assertRaises(InvalidInputError):
+                patch_document(original, note, ["metadata.title"])
