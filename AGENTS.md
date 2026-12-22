@@ -73,9 +73,10 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
   `index.rebuild(records, embed=False)` to keep MCP startup fast; `sync_index` and `reindex_all`
   batch-backfill missing/stale vectors directly from SQLite without re-parsing unchanged files.
 - **FastEmbed worker & prefixes (`src/shardmind/embeddings/`):**
-  - `fastembed`'s `OnnxTextEmbedding` does not prepend asymmetric query/document prompts, so
-    `default_model_prefixes()` applies trained defaults for `bge-`, `nomic-embed`,
-    `qwen3-embedding`, `embeddinggemma`, and `e5-` (override via env vars; `""` disables).
+  - `fastembed`'s `OnnxTextEmbedding` does not prepend asymmetric query/document prompts (nor do
+    local OpenAI-compatible servers), so `default_model_prefixes()` applies trained defaults for
+    `bge-`, `nomic-embed`, `qwen3-embedding`, `embeddinggemma`, and `e5-` on both `fastembed` and
+    `openai-compat` (override via env vars; `""` disables).
   - In-process ONNX Runtime teardown retains 50–99.8% of loaded RSS on macOS, so when
     `SHARDMIND_EMBEDDING_IDLE_SECONDS > 0` (default `300`), `FastEmbedEmbeddingProvider` runs
     lazily inside `fastembed_worker.py` (JSON lines over redirected fd 1) and exits on idle to

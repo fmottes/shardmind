@@ -221,8 +221,11 @@ class LiveReconciler:
                 offset=offset,
                 search_mode=search_mode,
             )
+            stats_by_id = self.index.get_document_stats_by_ids(
+                [candidate.id for candidate in indexed_results]
+            )
             for candidate in indexed_results:
-                stat = self.index.get_document_stat(candidate.id)
+                stat = stats_by_id.get(candidate.id)
                 mtime_ns = stat[1] if stat is not None else 0
                 size = stat[2] if stat is not None else 0
                 status_tag, resolved = self.reconcile_with_cache(
@@ -781,6 +784,14 @@ class LiveReconciler:
         budget_skips = 0
         objects_truncated = 0
 
+        candidate_stats = self.index.get_document_stats_by_ids(
+            [
+                doc_id
+                for doc_id, _, _, _, is_explicit in candidates
+                if not is_explicit and doc_id not in conflict_records
+            ]
+        )
+
         for doc_id, source, hops, score, is_explicit in candidates:
             if len(objects_included) >= max_objects or budget_exhausted:
                 objects_truncated += 1
@@ -798,7 +809,7 @@ class LiveReconciler:
                 ):
                     continue
             else:
-                stat = self.index.get_document_stat(doc_id)
+                stat = candidate_stats.get(doc_id)
                 if stat is None:
                     continue
                 doc_path, mtime_ns, size = stat
@@ -812,10 +823,14 @@ class LiveReconciler:
                 if status_tag == "deleted":
                     continue
                 if status_tag == "fresh":
-                    try:
-                        record, path = self.vault.read_object(doc_id)
-                    except ShardMindError:
-                        continue
+                    fresh = self.vault.read_verified_path(doc_path)
+                    if fresh is not None and fresh[0].id == doc_id:
+                        record, path = fresh
+                    else:
+                        try:
+                            record, path = self.vault.read_object(doc_id)
+                        except ShardMindError:
+                            continue
                 else:
                     assert resolved is not None
                     record, path = resolved

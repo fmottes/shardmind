@@ -10,7 +10,11 @@ import urllib.request
 from collections.abc import Sequence
 from typing import Any
 
-from shardmind.embeddings.base import EmbeddingError, normalize_vector_batch
+from shardmind.embeddings.base import (
+    EmbeddingError,
+    default_model_prefixes,
+    normalize_vector_batch,
+)
 
 
 def _normalize_embeddings_endpoint(base_url: str) -> str:
@@ -36,8 +40,8 @@ class OpenAICompatEmbeddingProvider:
         api_key: str = "",
         timeout_seconds: float = 30.0,
         batch_size: int = 32,
-        query_prefix: str = "",
-        document_prefix: str = "",
+        query_prefix: str | None = None,
+        document_prefix: str | None = None,
         dimensions: int | None = None,
     ) -> None:
         clean_model = model.strip()
@@ -49,13 +53,14 @@ class OpenAICompatEmbeddingProvider:
             raise ValueError("timeout_seconds must be a finite positive number.")
         if dimensions is not None and dimensions <= 0:
             raise ValueError("dimensions must be positive when provided.")
+        default_q, default_d = default_model_prefixes(clean_model)
         self._endpoint = _normalize_embeddings_endpoint(base_url)
         self._model = clean_model
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
         self._batch_size = batch_size
-        self._query_prefix = query_prefix
-        self._document_prefix = document_prefix
+        self._query_prefix = default_q if query_prefix is None else query_prefix
+        self._document_prefix = default_d if document_prefix is None else document_prefix
         self._requested_dimensions = dimensions
         self._detected_dimensions: int | None = None
 
@@ -66,6 +71,14 @@ class OpenAICompatEmbeddingProvider:
     @property
     def model_id(self) -> str:
         return self._model
+
+    @property
+    def query_prefix(self) -> str:
+        return self._query_prefix
+
+    @property
+    def document_prefix(self) -> str:
+        return self._document_prefix
 
     @property
     def dimensions(self) -> int | None:

@@ -29,6 +29,7 @@ SEMANTIC_PAPER_CARD_SECTIONS = frozenset(
     PAPER_CARD_SECTION_LABELS[key]
     for key in ("summary", "main_claims", "why_relevant", "limitations", "notes", "user_notes")
 )
+_ALL_SEMANTIC_SECTIONS = tuple(sorted(SEMANTIC_NOTE_SECTIONS | SEMANTIC_PAPER_CARD_SECTIONS))
 EMBEDDING_CHUNK_MAX_CHARS = 1500
 EMBEDDING_CHUNK_OVERLAP_CHARS = 200
 EMBEDDING_MAX_CHUNKS_PER_SECTION = 32
@@ -347,8 +348,15 @@ def backfill_embeddings(
     )
     doc_rows = connection.execute("SELECT id, type, title FROM documents ORDER BY id").fetchall()
     chunks_by_doc: dict[str, list[tuple[str, str]]] = {}
+    section_placeholders = ", ".join(["?"] * len(_ALL_SEMANTIC_SECTIONS))
     for row in connection.execute(
-        "SELECT document_id, section_name, content FROM chunks ORDER BY chunk_id"
+        f"""
+        SELECT document_id, section_name, content
+        FROM chunks
+        WHERE section_name IN ({section_placeholders})
+        ORDER BY chunk_id
+        """,
+        _ALL_SEMANTIC_SECTIONS,
     ).fetchall():
         chunks_by_doc.setdefault(str(row[0]), []).append((str(row[1]), str(row[2])))
 

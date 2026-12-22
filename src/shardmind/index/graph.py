@@ -332,6 +332,8 @@ def _fetch_frontier_edges(
     connection: sqlite3.Connection,
     frontier: Sequence[str],
     doc_rows: dict[str, dict[str, object]],
+    *,
+    include_metadata: bool = True,
 ) -> tuple[list[tuple[str, str]], dict[str, sqlite3.Row | dict[str, object]]]:
     """Fetch resolved outgoing and incoming edges incident to frontier nodes."""
     frontier_set = set(frontier)
@@ -340,6 +342,7 @@ def _fetch_frontier_edges(
 
     # Outgoing batch from frontier
     out_raw_links: list[sqlite3.Row] = []
+    out_order_clause = "ORDER BY source_id ASC, rowid ASC" if include_metadata else ""
     for start in range(0, len(frontier), STEM_BATCH_SIZE):
         batch = frontier[start : start + STEM_BATCH_SIZE]
         placeholders = ", ".join(["?"] * len(batch))
@@ -349,7 +352,7 @@ def _fetch_frontier_edges(
                 SELECT source_id, target_stem, target_stem_fold, target_path
                 FROM links
                 WHERE source_id IN ({placeholders})
-                ORDER BY source_id ASC, rowid ASC
+                {out_order_clause}
                 """,
                 batch,
             ).fetchall()
@@ -362,13 +365,17 @@ def _fetch_frontier_edges(
             seen_out_folds.add(fold)
             out_folds.append(fold)
     out_candidates_by_fold: dict[str, list[sqlite3.Row]] = {}
+    out_doc_columns = (
+        "id, type, title, path, stem, stem_fold, tags, updated_at, mtime_ns, size"
+        if include_metadata
+        else "id, path, stem, stem_fold"
+    )
     for start in range(0, len(out_folds), STEM_BATCH_SIZE):
         batch = out_folds[start : start + STEM_BATCH_SIZE]
         placeholders = ", ".join(["?"] * len(batch))
         cand_rows = connection.execute(
             f"""
-            SELECT
-                id, type, title, path, stem, stem_fold, tags, updated_at, mtime_ns, size
+            SELECT {out_doc_columns}
             FROM documents
             WHERE stem_fold IN ({placeholders})
             """,
@@ -389,7 +396,7 @@ def _fetch_frontier_edges(
         if target_id == source_id:
             continue
         hop_edges.append((source_id, target_id))
-        if target_id not in discovered_rows:
+        if include_metadata and target_id not in discovered_rows:
             discovered_rows[target_id] = resolved
 
     # Incoming batch into frontier
@@ -418,9 +425,8 @@ def _fetch_frontier_edges(
     for start in range(0, len(frontier_folds), STEM_BATCH_SIZE):
         batch = frontier_folds[start : start + STEM_BATCH_SIZE]
         placeholders = ", ".join(["?"] * len(batch))
-        in_raw_links.extend(
-            connection.execute(
-                f"""
+        if include_metadata:
+            in_sql = f"""
                 SELECT
                     l.source_id,
                     l.target_stem,
@@ -439,10 +445,14 @@ def _fetch_frontier_edges(
                 JOIN documents d ON d.id = l.source_id
                 WHERE l.target_stem_fold IN ({placeholders})
                 ORDER BY d.updated_at DESC, l.source_id ASC, l.rowid ASC
-                """,
-                batch,
-            ).fetchall()
-        )
+            """
+        else:
+            in_sql = f"""
+                SELECT source_id, target_stem, target_stem_fold, target_path
+                FROM links
+                WHERE target_stem_fold IN ({placeholders})
+            """
+        in_raw_links.extend(connection.execute(in_sql, batch).fetchall())
     for link_row in in_raw_links:
         resolved = resolve_target_document(
             str(link_row["target_stem"]),
@@ -456,7 +466,7 @@ def _fetch_frontier_edges(
         if target_id not in frontier_set or source_id == target_id:
             continue
         hop_edges.append((source_id, target_id))
-        if source_id not in discovered_rows:
+        if include_metadata and source_id not in discovered_rows:
             discovered_rows[source_id] = {
                 "id": source_id,
                 "type": str(link_row["type"]),
@@ -578,7 +588,12 @@ def get_ego_graph(
 
     unqueried = [doc_id for doc_id in nodes_by_id if doc_id not in queried_ids]
     if unqueried:
-        extra_edges, _ = _fetch_frontier_edges(connection, unqueried, doc_rows)
+        extra_edges, _ = _fetch_frontier_edges(
+            connection,
+            unqueried,
+            doc_rows,
+            include_metadata=False,
+        )
         for source_id, target_id in extra_edges:
             if source_id in neighbors_by_id:
                 neighbors_by_id[source_id].add(target_id)

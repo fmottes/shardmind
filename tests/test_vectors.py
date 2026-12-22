@@ -600,6 +600,93 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             backfill_embeddings(conn, self.provider, batch_size=0)
 
+    def test_sync_index_preserves_embeddings_across_manual_disk_moves(self) -> None:
+        note, note_path = self.runtime.vault.create_note(
+            title="Moved Note",
+            content="Persistent semantic content for note.",
+            relative_path="notes/inbox/moved-note.md",
+        )
+        card, card_path = self.runtime.vault.create_paper_card(
+            title="Moved Paper",
+            citekey="move2026paper",
+            sections={"summary": "Persistent semantic summary for paper."},
+            relative_path="library/papers/moved-paper.md",
+        )
+        self.provider.doc_batches.clear()
+
+        vault_root = self.runtime.settings.vault_path
+        new_note_rel = "notes/projects/moved-note-renamed.md"
+        new_card_rel = "library/papers/sub/moved-paper-renamed.md"
+        (vault_root / new_note_rel).parent.mkdir(parents=True, exist_ok=True)
+        (vault_root / new_card_rel).parent.mkdir(parents=True, exist_ok=True)
+        (vault_root / note_path).replace(vault_root / new_note_rel)
+        (vault_root / card_path).replace(vault_root / new_card_rel)
+
+        report = self.runtime.vault.sync_index()
+        self.assertEqual(report["added"], 0)
+        self.assertEqual(report["updated"], 2)
+        self.assertEqual(report["removed"], 0)
+        self.assertEqual(report["embedded_documents"], 0)
+        self.assertEqual(report["embedded_chunks"], 0)
+        self.assertEqual(self.provider.doc_batches, [])
+        self.assertEqual(self.runtime.index.get_path(note.id), new_note_rel)
+        self.assertEqual(self.runtime.index.get_path(card.id), new_card_rel)
+
+    def test_sync_index_citekey_reuse_and_conflicting_move_cleanup(self) -> None:
+        from shardmind.models import PaperCard
+        from shardmind.vault.markdown import render_paper_card
+
+        vault_root = self.runtime.settings.vault_path
+        existing, _ = self.runtime.vault.create_paper_card(
+            title="Keeper Paper",
+            citekey="keep2026one",
+            relative_path="library/papers/keeper.md",
+        )
+        deleted_card, deleted_path = self.runtime.vault.create_paper_card(
+            title="Deleted Paper",
+            citekey="reuse2026key",
+            relative_path="library/papers/deleted.md",
+        )
+        moving_card, moving_path = self.runtime.vault.create_paper_card(
+            title="Moving Conflict Paper",
+            citekey="move2026old",
+            relative_path="library/papers/moving-old.md",
+        )
+
+        # Delete deleted_card and create a brand-new card reusing its citekey in one sync.
+        (vault_root / deleted_path).unlink()
+        reused_card = PaperCard(
+            id="paper-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            title="Replacement Paper",
+            citekey="reuse2026key",
+            created_at="2026-03-18T15:42:00Z",
+            updated_at="2026-03-18T15:42:00Z",
+        )
+        (vault_root / "library/papers/replacement.md").write_text(
+            render_paper_card(reused_card),
+            encoding="utf-8",
+        )
+
+        # Move moving_card AND change its citekey to conflict with existing -> skip & clean old.
+        moving_card.citekey = existing.citekey
+        (vault_root / moving_path).unlink()
+        conflict_rel = "library/papers/moving-conflict.md"
+        (vault_root / conflict_rel).write_text(
+            render_paper_card(moving_card),
+            encoding="utf-8",
+        )
+
+        report = self.runtime.vault.sync_index()
+        self.assertEqual(report["added"], 1)
+        self.assertEqual(report["removed"], 2)
+        self.assertIn(conflict_rel, report["skipped_paths"])
+        self.assertIsNone(self.runtime.index.get_path(deleted_card.id))
+        self.assertIsNone(self.runtime.index.get_path(moving_card.id))
+        self.assertEqual(
+            self.runtime.index.get_path(reused_card.id),
+            "library/papers/replacement.md",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

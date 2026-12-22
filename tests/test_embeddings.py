@@ -290,6 +290,52 @@ class OpenAICompatEmbeddingProviderTest(unittest.TestCase):
             ):
                 provider.embed_documents(batch)
 
+    def test_auto_applies_default_model_prefixes_and_allows_empty_override(self) -> None:
+        captured_inputs: list[list[str]] = []
+
+        def fake_urlopen(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            _ = timeout
+            body = json.loads(req.data.decode("utf-8"))
+            captured_inputs.append(list(body["input"]))
+            items = [{"index": i, "embedding": [1.0, 0.0]} for i in range(len(body["input"]))]
+            return _FakeHTTPResponse(json.dumps({"data": items}).encode("utf-8"))
+
+        auto_provider = OpenAICompatEmbeddingProvider(
+            "http://127.0.0.1:11434/v1",
+            "nomic-embed-text:latest",
+        )
+        self.assertEqual(auto_provider.query_prefix, "search_query: ")
+        self.assertEqual(auto_provider.document_prefix, "search_document: ")
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            auto_provider.embed_documents(["doc"])
+            auto_provider.embed_query("qry")
+        self.assertEqual(
+            captured_inputs,
+            [["search_document: doc"], ["search_query: qry"]],
+        )
+
+        # Explicit empty override disables defaults both directly and via factory.
+        base = dict(
+            project_root=None,
+            vault_path=Path("/tmp/v"),
+            sqlite_path=Path("/tmp/s.sqlite3"),
+            shared_path=Path("/tmp/shared"),
+            embedding_backend="openai-compat",
+            embedding_url="http://127.0.0.1:11434/v1",
+            embedding_model="nomic-embed-text:latest",
+        )
+        factory_auto = create_embedding_provider(Settings(**base))
+        assert isinstance(factory_auto, OpenAICompatEmbeddingProvider)
+        self.assertEqual(factory_auto.query_prefix, "search_query: ")
+        self.assertEqual(factory_auto.document_prefix, "search_document: ")
+
+        factory_disabled = create_embedding_provider(
+            Settings(**base, embedding_query_prefix="", embedding_document_prefix="")
+        )
+        assert isinstance(factory_disabled, OpenAICompatEmbeddingProvider)
+        self.assertEqual(factory_disabled.query_prefix, "")
+        self.assertEqual(factory_disabled.document_prefix, "")
+
 
 class FastEmbedEmbeddingProviderTest(unittest.TestCase):
     def setUp(self) -> None:

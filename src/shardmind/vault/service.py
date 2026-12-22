@@ -74,6 +74,7 @@ class VaultService:
         self.index = index
         self.default_note_destination = candidate
         bootstrap_vault(vault_path)
+        self._resolved_vault_path = self.vault_path.resolve()
 
     def create_note(
         self,
@@ -438,6 +439,10 @@ class VaultService:
         self._try_reindex_if_available(record, rel_path)
         return record, rel_path
 
+    def read_verified_path(self, relative_path: str) -> tuple[ObjectRecord, str] | None:
+        """Read an object directly from a vault-relative path with symlink checks."""
+        return self._read_from_relative_path(relative_path)
+
     def read_note(self, note_id_value: str) -> tuple[Note, str]:
         record, relative_path = self.read_object(note_id_value)
         if isinstance(record, Note):
@@ -516,7 +521,7 @@ class VaultService:
         scan_cache_loader: Callable[[], dict[str, tuple[ObjectRecord, str]]] | None = None,
     ) -> tuple[str, tuple[ObjectRecord, str] | None]:
         target = self.vault_path / relative_path
-        within_vault = target.resolve().is_relative_to(self.vault_path.resolve())
+        within_vault = target.resolve().is_relative_to(self._resolved_vault_path)
         if within_vault:
             try:
                 st = target.stat()
@@ -653,11 +658,6 @@ class VaultService:
         unchanged = 0
         skipped_paths: list[str] = []
 
-        for indexed_path, (doc_id, _, _) in indexed.items():
-            if indexed_path not in disk_stats:
-                self.index.remove_object(doc_id)
-                removed_ids.add(doc_id)
-
         unchanged_paths: set[str] = set()
         active_ids: set[str] = set()
         for rel_path, (mtime_ns, size) in disk_stats.items():
@@ -671,18 +671,44 @@ class VaultService:
                 active_ids.add(indexed_entry[0])
                 unchanged += 1
 
+        vanished_ids = {
+            doc_id
+            for indexed_path, (doc_id, _, _) in indexed.items()
+            if indexed_path not in disk_stats
+        }
+        parsed_changed: list[tuple[str, int, int, ObjectRecord | None]] = []
         for rel_path, (mtime_ns, size) in disk_stats.items():
             if rel_path in unchanged_paths:
                 continue
-            indexed_entry = indexed.get(rel_path)
             parsed = self._safe_parse_object_path(self.vault_path / rel_path)
-            if parsed is None:
+            parsed_changed.append((rel_path, mtime_ns, size, None if parsed is None else parsed[0]))
+
+        candidate_reappearing_ids = {
+            record.id for _, _, _, record in parsed_changed if record is not None
+        }
+        # Remove truly deleted IDs first so freed citekeys are available to newly added cards,
+        # while deferring IDs that reappear at a new path so embeddings are preserved on move.
+        for doc_id in vanished_ids:
+            if doc_id not in candidate_reappearing_ids and doc_id not in active_ids:
+                self.index.remove_object(doc_id)
+                removed_ids.add(doc_id)
+
+        stale_candidate_ids: set[str] = set(vanished_ids)
+        for rel_path, mtime_ns, size, record in parsed_changed:
+            indexed_entry = indexed.get(rel_path)
+            if record is None:
                 skipped_paths.append(rel_path)
-                if indexed_entry is not None and self.index.get_path(indexed_entry[0]) == rel_path:
-                    self.index.remove_object(indexed_entry[0])
-                    removed_ids.add(indexed_entry[0])
+                if indexed_entry is not None:
+                    old_id = indexed_entry[0]
+                    stale_candidate_ids.add(old_id)
+                    if (
+                        old_id not in candidate_reappearing_ids
+                        and old_id not in active_ids
+                        and self.index.get_path(old_id) == rel_path
+                    ):
+                        self.index.remove_object(old_id)
+                        removed_ids.add(old_id)
                 continue
-            record, _ = parsed
             if record.id in active_ids:
                 skipped_paths.append(rel_path)
                 continue
@@ -696,13 +722,16 @@ class VaultService:
             ):
                 skipped_paths.append(rel_path)
                 continue
-            if (
-                indexed_entry is not None
-                and indexed_entry[0] != record.id
-                and self.index.get_path(indexed_entry[0]) == rel_path
-            ):
-                self.index.remove_object(indexed_entry[0])
-                removed_ids.add(indexed_entry[0])
+            if indexed_entry is not None and indexed_entry[0] != record.id:
+                old_id = indexed_entry[0]
+                stale_candidate_ids.add(old_id)
+                if (
+                    old_id not in candidate_reappearing_ids
+                    and old_id not in active_ids
+                    and self.index.get_path(old_id) == rel_path
+                ):
+                    self.index.remove_object(old_id)
+                    removed_ids.add(old_id)
             active_ids.add(record.id)
             if record.id in removed_ids:
                 removed_ids.discard(record.id)
@@ -719,6 +748,11 @@ class VaultService:
                 size=size,
                 embed=False,
             )
+
+        for doc_id in stale_candidate_ids:
+            if doc_id not in active_ids and doc_id not in removed_ids:
+                self.index.remove_object(doc_id)
+                removed_ids.add(doc_id)
 
         embed_report = self.index.backfill_embeddings()
         return {
@@ -754,9 +788,6 @@ class VaultService:
         except OSError:
             # Logging is best-effort; a log failure must not turn a completed write into an error.
             return
-
-    def _note_paths(self) -> list[Path]:
-        return [path for path in self._object_paths() if self._expected_object_type(path) == "note"]
 
     def _paper_card_paths(self) -> list[Path]:
         base = self.vault_path / PAPER_CARD_ROOT
@@ -795,9 +826,8 @@ class VaultService:
         return record, relative_path
 
     def _ensure_within_vault(self, target: Path, relative_path: str) -> None:
-        vault_root = self.vault_path.resolve()
         resolved = target.resolve()
-        if not resolved.is_relative_to(vault_root):
+        if not resolved.is_relative_to(self._resolved_vault_path):
             raise InvalidInputError(f"Path '{relative_path}' resolves outside the vault.")
 
     def _stat_relative_path(self, relative_path: str) -> tuple[int, int]:
@@ -929,7 +959,7 @@ class VaultService:
     ) -> str:
         if relative_path is None:
             return f"notes/{destination}/{self._object_stem(title, object_id)}.md"
-        return self._validate_new_relative_path(relative_path, expected_type="note")
+        return self._validate_relative_path(relative_path, expected_type="note")
 
     def _paper_card_create_path(
         self,
@@ -940,7 +970,7 @@ class VaultService:
     ) -> str:
         if relative_path is None:
             return f"library/papers/{self._object_stem(title, object_id)}.md"
-        return self._validate_new_relative_path(relative_path, expected_type="paper-card")
+        return self._validate_relative_path(relative_path, expected_type="paper-card")
 
     def _title_from_content(self, content: str) -> str:
         first_line = next(
@@ -998,9 +1028,6 @@ class VaultService:
             raise InvalidInputError("Paper card relative_path must stay under library/papers/.")
         return normalized
 
-    def _validate_new_relative_path(self, relative_path: str, *, expected_type: str) -> str:
-        return self._validate_relative_path(relative_path, expected_type=expected_type)
-
     def _normalize_relative_path(self, relative_path: str) -> str:
         if not isinstance(relative_path, str) or not relative_path.strip():
             raise InvalidInputError("relative_path must be a non-empty string.")
@@ -1046,7 +1073,7 @@ class VaultService:
         return self._classify_relative_path(relative_path)
 
     def _parse_object_path(self, path: Path) -> ObjectRecord:
-        if not path.resolve().is_relative_to(self.vault_path.resolve()):
+        if not path.resolve().is_relative_to(self._resolved_vault_path):
             raise ValueError(f"Path '{path}' resolves outside the vault.")
         expected_type = self._expected_object_type(path)
         if expected_type is None:

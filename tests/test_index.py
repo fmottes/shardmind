@@ -1600,3 +1600,31 @@ class IndexServiceTest(unittest.TestCase):
         capped_nodes, _, _ = self.runtime.index.get_ego_graph([hub.id], max_hops=1, max_nodes=2)
         self.assertEqual(len(capped_nodes), 2)
         self.assertEqual(capped_nodes[hub.id]["degree"], 6)
+
+    def test_get_document_stats_by_ids_and_degree_only_query_plan(self) -> None:
+        self.assertEqual(self.runtime.index.get_document_stats_by_ids([]), {})
+        n1, p1 = self.runtime.vault.create_note(title="Stat One", content="one")
+        n2, p2 = self.runtime.vault.create_note(title="Stat Two", content="two")
+
+        stats = self.runtime.index.get_document_stats_by_ids([n1.id, "missing-id", n2.id, n1.id])
+        self.assertEqual(set(stats.keys()), {n1.id, n2.id})
+        self.assertEqual(stats[n1.id][0], p1)
+        self.assertEqual(stats[n2.id][0], p2)
+        self.assertEqual(stats[n1.id], self.runtime.index.get_document_stat(n1.id))
+
+        connection = self.runtime.index.connection
+        self.assertIsNotNone(connection)
+        degree_in_plan = " ".join(
+            str(row[3])
+            for row in connection.execute(
+                """
+                EXPLAIN QUERY PLAN
+                SELECT source_id, target_stem, target_stem_fold, target_path
+                FROM links
+                WHERE target_stem_fold IN (?, ?)
+                """,
+                ("alpha", "beta"),
+            ).fetchall()
+        )
+        self.assertIn("links_target_stem_fold_idx", degree_in_plan)
+        self.assertNotIn("SCAN ", degree_in_plan)

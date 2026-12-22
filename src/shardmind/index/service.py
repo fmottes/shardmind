@@ -37,9 +37,9 @@ from shardmind.index.graph import (
 )
 from shardmind.index.schema import SCHEMA_VERSION, initialize_schema
 from shardmind.index.search import (
+    build_document_filter_clauses,
     encode_tags,
     fuse_hybrid_results,
-    path_scope_clause,
     search_documents,
 )
 from shardmind.index.vectors import (
@@ -234,6 +234,26 @@ class IndexService:
             return None
         return (str(row["path"]), int(row["mtime_ns"]), int(row["size"]))
 
+    def get_document_stats_by_ids(
+        self,
+        document_ids: Sequence[str],
+    ) -> dict[str, tuple[str, int, int]]:
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return {}
+        connection = self._require_connection()
+        stats: dict[str, tuple[str, int, int]] = {}
+        for start in range(0, len(unique_ids), 500):
+            batch = unique_ids[start : start + 500]
+            placeholders = ", ".join(["?"] * len(batch))
+            rows = connection.execute(
+                f"SELECT id, path, mtime_ns, size FROM documents WHERE id IN ({placeholders})",
+                batch,
+            ).fetchall()
+            for row in rows:
+                stats[str(row[0])] = (str(row[1]), int(row[2]), int(row[3]))
+        return stats
+
     def get_id_by_path(self, path: str) -> str | None:
         row = (
             self._require_connection()
@@ -315,6 +335,18 @@ class IndexService:
         )
         return matches[0] if matches else None
 
+    def _tag_filter_clause(
+        self,
+        object_type: str | None,
+        path_scope: str | None,
+    ) -> tuple[str, list[object]]:
+        filters, params = build_document_filter_clauses(
+            object_types=[object_type] if object_type else None,
+            path_scope=path_scope,
+        )
+        where_clause = f"WHERE {' AND '.join(filters)}" if filters else ""
+        return where_clause, params
+
     def list_objects(
         self,
         object_type: str | None = None,
@@ -327,35 +359,21 @@ class IndexService:
         year_min: int | None = None,
         year_max: int | None = None,
     ) -> list[dict[str, object]]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if object_type:
-            clauses.append("type = ?")
-            params.append(object_type)
-        if path_scope:
-            scoped = path_scope_clause(path_scope)
-            if scoped is not None:
-                clause, scope_params = scoped
-                clauses.append(clause)
-                params.extend(scope_params)
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(status)
-        if year is not None:
-            clauses.append("year = ?")
-            params.append(year)
-        if year_min is not None:
-            clauses.append("year >= ?")
-            params.append(year_min)
-        if year_max is not None:
-            clauses.append("year <= ?")
-            params.append(year_max)
+        clauses, params = build_document_filter_clauses(
+            object_types=[object_type] if object_type else None,
+            path_scope=path_scope,
+            status=status,
+            year=year,
+            year_min=year_min,
+            year_max=year_max,
+        )
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         query = f"""
-            SELECT id, type, title, path, updated_at, status, year, mtime_ns, size
-            FROM documents
+            SELECT d.id, d.type, d.title, d.path, d.updated_at, d.status, d.year,
+                   d.mtime_ns, d.size
+            FROM documents d
             {where_clause}
-            ORDER BY updated_at DESC
+            ORDER BY d.updated_at DESC
             LIMIT ? OFFSET ?
         """
         params.extend([limit, offset])
@@ -368,18 +386,7 @@ class IndexService:
         path_scope: str | None = None,
         limit: int = 200,
     ) -> list[str]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if object_type:
-            clauses.append("d.type = ?")
-            params.append(object_type)
-        if path_scope:
-            scoped = path_scope_clause(path_scope, column="d.path")
-            if scoped is not None:
-                clause, scope_params = scoped
-                clauses.append(clause)
-                params.extend(scope_params)
-        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_clause, params = self._tag_filter_clause(object_type, path_scope)
         query = f"""
             SELECT DISTINCT t.tag AS tag
             FROM tags t
@@ -398,18 +405,7 @@ class IndexService:
         path_scope: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, object]]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if object_type:
-            clauses.append("d.type = ?")
-            params.append(object_type)
-        if path_scope:
-            scoped = path_scope_clause(path_scope, column="d.path")
-            if scoped is not None:
-                clause, scope_params = scoped
-                clauses.append(clause)
-                params.extend(scope_params)
-        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_clause, params = self._tag_filter_clause(object_type, path_scope)
         query = f"""
             SELECT t.tag AS tag, COUNT(DISTINCT t.document_id) AS count
             FROM tags t
@@ -428,18 +424,7 @@ class IndexService:
         object_type: str | None = None,
         path_scope: str | None = None,
     ) -> list[dict[str, object]]:
-        clauses: list[str] = []
-        params: list[object] = []
-        if object_type:
-            clauses.append("d.type = ?")
-            params.append(object_type)
-        if path_scope:
-            scoped = path_scope_clause(path_scope, column="d.path")
-            if scoped is not None:
-                clause, scope_params = scoped
-                clauses.append(clause)
-                params.extend(scope_params)
-        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        where_clause, params = self._tag_filter_clause(object_type, path_scope)
         query = f"""
             SELECT
                 t.tag AS tag,
