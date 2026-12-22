@@ -299,6 +299,19 @@ class ReviewTests(unittest.TestCase):
                 self.assertEqual(self.r.index.get_path(note.id), path)
         self.assertEqual(self.r.vault.sync_index()["updated"], 1)
 
+    def test_markdown_links_do_not_interrupt_scans(self):
+        note, path = self.r.vault.create_note("still searchable")
+        root = self.v / "notes"
+        (root / "loop.md").symlink_to("loop.md")
+        (root / "broken.md").symlink_to("missing")
+        (root / "alias.md").symlink_to(self.v / path)
+        (root / "ignored.MD").write_text("uppercase suffix")
+        skipped = ["notes/alias.md", "notes/broken.md", "notes/loop.md"]
+        self.assertEqual(self.r.vault.sync_index()["skipped_paths"], skipped)
+        self.assertEqual(self.r.vault.rebuild_index(), (1, skipped, []))
+        self.assertEqual(self.r.vault.list_indexable_objects()[1], skipped)
+        self.assertEqual(self.r.index.get_path(note.id), path)
+
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
         with closing(sqlite3.connect(db)) as con:

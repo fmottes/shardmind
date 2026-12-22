@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -716,6 +717,19 @@ class VaultService:
             records.append(parsed)
         return records, skipped_paths
 
+    def _index_stat(self, path: Path, relative: str) -> os.stat_result | None:
+        """Ignore links and vanishing files, but surface genuine scan errors."""
+        try:
+            info = path.lstat()
+            if (
+                stat.S_ISREG(info.st_mode)
+                and path.resolve() == self._resolved_vault_path / relative
+            ):
+                return info
+        except (FileNotFoundError, RuntimeError):
+            pass
+        return None
+
     def list_indexable_objects_with_stats(
         self,
     ) -> tuple[list[tuple[ObjectRecord, str, int, int]], list[str]]:
@@ -723,9 +737,8 @@ class VaultService:
         skipped_paths: list[str] = []
         for path in self._object_paths():
             rel_path = path.relative_to(self.vault_path).as_posix()
-            try:
-                st = path.stat()
-            except FileNotFoundError:
+            st = self._index_stat(path, rel_path)
+            if st is None:
                 skipped_paths.append(rel_path)
                 continue
             parsed = self._safe_parse_object_path(path, strict_io=True)
@@ -753,12 +766,8 @@ class VaultService:
         skipped = []
         for path in self._paper_card_paths() if papers_only else self._object_paths():
             rel = path.relative_to(self.vault_path).as_posix()
-            try:
-                if path.resolve() != self._resolved_vault_path / rel:
-                    skipped.append(rel)
-                    continue
-                st = path.stat()
-            except (FileNotFoundError, RuntimeError):
+            st = self._index_stat(path, rel)
+            if st is None:
                 skipped.append(rel)
                 continue
             old = indexed.get(rel)
@@ -853,8 +862,10 @@ class VaultService:
         while pending:
             folder = pending.pop()
             try:
-                if folder.resolve() != self._resolved_vault_path / folder.relative_to(
-                    self.vault_path
+                if (
+                    folder.is_symlink()
+                    or folder.resolve()
+                    != self._resolved_vault_path / folder.relative_to(self.vault_path)
                 ):
                     continue
                 entries = os.scandir(folder)
@@ -864,7 +875,9 @@ class VaultService:
                 for entry in entries:
                     if entry.is_dir(follow_symlinks=False):
                         pending.append(Path(entry.path))
-                    elif Path(entry.name).match("*.md") and entry.is_file():
+                    elif entry.name.endswith(".md") and (
+                        entry.is_symlink() or entry.is_file(follow_symlinks=False)
+                    ):
                         paths.append(Path(entry.path))
         return sorted(paths)
 
@@ -1180,7 +1193,9 @@ class VaultService:
         return self._classify_relative_path(relative_path)
 
     def _parse_object_path(self, path: Path) -> ObjectRecord:
-        if path.resolve() != self._resolved_vault_path / path.relative_to(self.vault_path):
+        if path.is_symlink() or path.resolve() != self._resolved_vault_path / path.relative_to(
+            self.vault_path
+        ):
             raise ValueError(f"Path '{path}' is a symlink or resolves outside the vault.")
         return self._parse_text(path, path.read_bytes().decode("utf-8"))
 
