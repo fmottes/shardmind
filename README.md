@@ -129,15 +129,21 @@ export SHARDMIND_EMBEDDING_MODEL=qwen3-embedding:0.6b
 | `SHARDMIND_EMBEDDING_URL` | — | Base URL or `/embeddings` endpoint (`openai-compat`) |
 | `SHARDMIND_EMBEDDING_API_KEY` | — | Optional bearer token (`openai-compat`) |
 | `SHARDMIND_EMBEDDING_IDLE_SECONDS` | `300` | Worker idle shutdown timeout (`0` keeps model in-process) |
-| `SHARDMIND_EMBEDDING_TIMEOUT_SECONDS` | `120` | Positive deadline per FastEmbed worker request, including model loading |
+| `SHARDMIND_EMBEDDING_TIMEOUT_SECONDS` | Backend-specific | Positive override in seconds for FastEmbed worker requests and OpenAI-compatible HTTP timeouts |
 | `SHARDMIND_MIN_SEMANTIC_SCORE` | per-model | Override cosine similarity cutoff (`-1.0` to `1.0`) |
 
 On startup, `shardmind-mcp` automatically syncs disk changes and backfills missing or stale
 embeddings for the active model before serving requests. Changing the backend, document prefix,
-endpoint or requested vector dimensions can trigger a new backfill. Startup skips model loading
-when vectors are current. The worker deadline does not cover in-process inference.
-`shardmind_sync_index`
-(or `uv run shardmind sync-index`) remains available for explicit mid-session refreshes.
+endpoint or requested vector dimensions can trigger a new backfill. Vectors for previous
+profiles remain available if you switch back. Startup skips model loading when vectors are current.
+
+FastEmbed workers allow 120 seconds per group of up to 16 texts, plus 900 seconds on the
+first request to a new worker for model download and loading. The HTTP backend defaults to
+a 30-second socket timeout. Setting `SHARDMIND_EMBEDDING_TIMEOUT_SECONDS` replaces these
+defaults with a fixed value, including during model startup. In-process FastEmbed has no
+worker deadline.
+
+Use `shardmind_sync_index` (or `uv run shardmind sync-index`) for mid-session refreshes.
 `shardmind_search` and `shardmind_get_context` accept an optional `search_mode` parameter:
 `"hybrid"` (default; falls back to lexical), `"lexical"`, or `"semantic"` (returns
 `EMBEDDINGS_UNAVAILABLE` if disabled/offline).
@@ -185,10 +191,14 @@ including external notes, to that endpoint for embedding during sync. Keep the d
 `none` backend or use local inference for a vault that must remain on your machine.
 
 ShardMind recognizes managed files by their frontmatter type and ID (`note-` or `paper-`
-followed by 32 lowercase hexadecimal characters). Managed writes validate the corresponding
-schema. If a manual change removes the managed note’s `# Content` heading, restore it before
-editing through ShardMind. Ambiguous section or YAML edits can return `INVALID_INPUT` to
-protect unrelated content.
+followed by 32 lowercase hexadecimal characters). Older prefixed IDs remain discoverable for
+paper cards in the protected folder and notes with creation and update timestamps and
+provenance. Content and metadata edits still require a schema-valid managed ID. Sync skips
+recognizably damaged managed headers. Restore the YAML and sync again to recover the original ID.
+
+A managed note with a missing `# Content` heading still accepts metadata changes. Restore the
+heading before appending or replacing the body. Ambiguous section or YAML edits can return
+`INVALID_INPUT` to protect unrelated content.
 
 1. Call `shardmind_get_object` with `relative_path` or `id` and read `ownership` and `revision`.
 2. Pass the returned `id` and `expected_revision` equal to that revision when appending, editing,
@@ -201,17 +211,26 @@ External IDs initially derive from the relative path. A manual rename can change
 a new file at an old path can inherit its ID. Use `shardmind_move_object` to retain identity.
 Keep `system/external-ids/` with your vault backups. It stores identity overrides for tool
 moves and deletes. Cooperating ShardMind processes share a vault lock. Other editors can
-still write between the last revision check and the filesystem operation.
+still write between the last revision check and the filesystem operation. On volumes without
+hard links, creates and moves use an exclusive copy. A competing file is protected, though a
+reader could see a copy in progress.
+
+After copying files by hand, run sync before editing by ID. Sync, rebuilds and reads of
+duplicate paths record conflicts. Edits recheck those known copies. A new copy that ShardMind
+has yet to discover will not block a write to the indexed original. Creating a paper or
+changing its title, URL or citekey also checks paper file timestamps and sizes to catch
+manual changes before enforcing uniqueness.
 
 ### Index maintenance
 
-Schema v5 binds each index to a resolved vault path. A recognized legacy index is rebuilt
-from Markdown and its vectors are recomputed on the next sync. For an unrecognized database,
+Schema v6 binds each index to a resolved vault path. An upgrade from v5 preserves vectors
+and refreshes external metadata on the next sync. Older recognized indexes are rebuilt
+from Markdown and their vectors are recomputed on the next sync. For an unrecognized database,
 a newer schema, or an index bound to another vault, choose a fresh `SHARDMIND_SQLITE_PATH`.
 Incremental sync compares size and modification time. Run `shardmind_reindex_all` after
 restoring files with preserved timestamps and sizes.
 
-Hybrid search ranks both candidate lists before pagination. Broad queries can take more
-time and memory. Run `uv run python -m evals.retrieval_eval --json` to check document
+Hybrid search ranks document IDs before fetching snippets and tags for the requested page.
+Path filters match exact, case-sensitive folder boundaries. Run `uv run python -m evals.retrieval_eval --json` to check document
 embedding coverage, effective modes and the `degraded` flag before comparing retrieval scores.
 Context requests with only explicit seeds skip search and return a null `search_mode`.

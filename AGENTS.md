@@ -61,9 +61,10 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 
 ## Embeddings & Retrieval Internals
 
-- **Schema v5 (`src/shardmind/index/schema.py`, `vectors.py`):** `embeddings` is keyed by
-  `(document_id, section_name, chunk_index, model_id)` with `dims`, `profile`, `content_hash`, `chunk_text`,
-  and float32 little-endian `vector BLOB`, indexed on `document_id` and `(model_id, dims, document_id)`.
+- **Schema v6 (`src/shardmind/index/schema.py`, `vectors.py`):** `embeddings` is keyed by
+  `(document_id, section_name, chunk_index, model_id, profile)` with `dims`, `content_hash`,
+  `chunk_text` and float32 little-endian `vector BLOB`, indexed on `document_id` and
+  `(model_id, dims, profile, document_id)`. The v5 migration retains existing vectors.
 - **Chunking:** Per-section with `Title` prepended (`Content` for notes; `Summary`, `Main claims`,
   `Why relevant`, `Limitations`, `Notes`, `User notes` for paper cards; skipping `Citekey`,
   `Authors`, `Year`, `Source`, `URL`, `Related links`), 1,500-char windows with 200-char overlap,
