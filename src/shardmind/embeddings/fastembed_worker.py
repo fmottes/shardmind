@@ -146,8 +146,13 @@ def main(argv: list[str] | None = None) -> int:
                     protocol_out,
                     {"ok": False, "error_type": "error", "message": str(exc)},
                 )
+    except BrokenPipeError:
+        return 0
     finally:
-        protocol_out.close()
+        try:
+            protocol_out.close()
+        except OSError:
+            pass
     return 0
 
 

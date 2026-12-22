@@ -447,6 +447,45 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 with self.assertRaises(EmbeddingError):
                     provider.embed_query("hello")
                 self.assertFalse(provider.is_loaded)
+                self.assertIsNone(provider._worker)  # noqa: SLF001
+                provider.close()
+
+    def test_isolated_worker_recovers_after_external_kill(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            stub_dir = Path(tempdir)
+            (stub_dir / "fastembed.py").write_text(
+                "class TextEmbedding:\n"
+                "    def __init__(self, model_name, cache_dir=None):\n"
+                "        self.model_name = model_name\n"
+                "    def embed(self, texts):\n"
+                "        return [[1.0, 2.0, 3.0, 4.0] for _ in texts]\n",
+                encoding="utf-8",
+            )
+            existing_pp = os.environ.get("PYTHONPATH", "")
+            new_pp = f"{stub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(stub_dir)
+            with (
+                patch.dict("os.environ", {"PYTHONPATH": new_pp}, clear=False),
+                patch("importlib.util.find_spec", return_value=object()),
+            ):
+                provider = FastEmbedEmbeddingProvider(
+                    model_name="fake/respawn",
+                    idle_unload_seconds=60.0,
+                    isolate_process=True,
+                )
+                self.addCleanup(provider.close)
+                first = provider.embed_query("hello")
+                self.assertEqual(len(first), 4)
+                assert provider._worker is not None  # noqa: SLF001
+                first_pid = provider._worker.pid  # noqa: SLF001
+                provider._worker.kill()  # noqa: SLF001
+                provider._worker.wait(timeout=2.0)  # noqa: SLF001
+
+                self.assertFalse(provider.is_loaded)
+                second = provider.embed_query("again")
+                self.assertEqual(len(second), 4)
+                self.assertTrue(provider.is_loaded)
+                assert provider._worker is not None  # noqa: SLF001
+                self.assertNotEqual(provider._worker.pid, first_pid)  # noqa: SLF001
                 provider.close()
 
 

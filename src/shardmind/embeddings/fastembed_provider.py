@@ -206,8 +206,10 @@ class FastEmbedEmbeddingProvider:
             raise EmbeddingError("FastEmbed worker returned malformed payload.")
         if not payload.get("ok"):
             message = str(payload.get("message") or "FastEmbed worker error.")
-            if payload.get("error_type") == "unavailable":
+            error_type = payload.get("error_type")
+            if error_type == "unavailable" or not self._worker_model_loaded:
                 self._terminate_worker_locked()
+            if error_type == "unavailable":
                 raise EmbeddingUnavailableError(message)
             raise EmbeddingError(message)
         count = payload.get("count")
@@ -239,8 +241,10 @@ class FastEmbedEmbeddingProvider:
         return vectors
 
     def _ensure_worker_locked(self) -> subprocess.Popen[str]:
-        if self._worker is not None and self._worker.poll() is None:
-            return self._worker
+        if self._worker is not None:
+            if self._worker.poll() is None:
+                return self._worker
+            self._terminate_worker_locked()
         if importlib.util.find_spec("fastembed") is None:
             raise EmbeddingUnavailableError(
                 "fastembed is not installed. "

@@ -14,6 +14,7 @@ from shardmind.embeddings.base import (
     EmbeddingError,
     EmbeddingProvider,
     dot_product,
+    normalize_vector,
     pack_vector,
     unpack_vector,
 )
@@ -74,6 +75,22 @@ def _make_snippet(text: str, max_chars: int = _SNIPPET_MAX_CHARS) -> str:
     return collapsed[: max_chars - 3].rstrip() + "..."
 
 
+def _prepare_packed_vectors(vectors: Sequence[Sequence[float]]) -> list[tuple[int, bytes]]:
+    packed: list[tuple[int, bytes]] = []
+    expected_dims: int | None = None
+    for vector in vectors:
+        normalized = normalize_vector(vector)
+        dims = len(normalized)
+        if expected_dims is None:
+            expected_dims = dims
+        elif dims != expected_dims:
+            raise EmbeddingError(
+                f"Embedding vector length mismatch: expected {expected_dims}, got {dims}."
+            )
+        packed.append((dims, pack_vector(normalized)))
+    return packed
+
+
 def split_section_text(
     text: str,
     *,
@@ -85,10 +102,10 @@ def split_section_text(
     cleaned = text.strip()
     if not cleaned:
         return []
-    if len(cleaned) <= max_chars:
-        return [cleaned]
     if max_chars <= 0 or max_chunks <= 0:
         return []
+    if len(cleaned) <= max_chars:
+        return [cleaned]
 
     effective_overlap = min(max(0, overlap), max(0, max_chars - 1))
     windows: list[str] = []
@@ -245,33 +262,28 @@ def sync_document_embeddings(
 
     try:
         vectors = provider.embed_documents([spec.embed_text for spec in missing])
+        if len(vectors) != len(missing):
+            raise EmbeddingError(
+                f"Embedding count mismatch: expected {len(missing)}, got {len(vectors)}."
+            )
+        packed_vectors = _prepare_packed_vectors(vectors)
     except EmbeddingError as exc:
         LOGGER.warning("Embedding failed for document %s: %s", document_id, exc)
         report.embedding_errors = 1
         return report
 
-    if len(vectors) != len(missing):
-        LOGGER.warning(
-            "Embedding count mismatch for document %s: expected %d, got %d",
-            document_id,
-            len(missing),
-            len(vectors),
-        )
-        report.embedding_errors = 1
-        return report
-
     rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
-    for spec, vector in zip(missing, vectors, strict=True):
+    for spec, (dims, blob) in zip(missing, packed_vectors, strict=True):
         rows_to_upsert.append(
             (
                 document_id,
                 spec.section_name,
                 spec.chunk_index,
                 provider.model_id,
-                len(vector),
+                dims,
                 spec.content_hash,
                 spec.chunk_text,
-                pack_vector(vector),
+                blob,
             )
         )
 
@@ -377,16 +389,13 @@ def backfill_embeddings(
         batch = missing_items[start : start + batch_size]
         try:
             vectors = provider.embed_documents([spec.embed_text for _, spec in batch])
+            if len(vectors) != len(batch):
+                raise EmbeddingError(
+                    f"Embedding backfill count mismatch: expected {len(batch)}, got {len(vectors)}."
+                )
+            packed_vectors = _prepare_packed_vectors(vectors)
         except EmbeddingError as exc:
             LOGGER.warning("Embedding backfill failed at offset %d: %s", start, exc)
-            report.embedding_errors += 1
-            break
-        if len(vectors) != len(batch):
-            LOGGER.warning(
-                "Embedding backfill count mismatch: expected %d, got %d",
-                len(batch),
-                len(vectors),
-            )
             report.embedding_errors += 1
             break
 
@@ -401,7 +410,7 @@ def backfill_embeddings(
                 ).fetchall()
             }
             rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
-            for (doc_id, spec), vector in zip(batch, vectors, strict=True):
+            for (doc_id, spec), (dims, blob) in zip(batch, packed_vectors, strict=True):
                 if doc_id not in live_docs:
                     continue
                 rows_to_upsert.append(
@@ -410,10 +419,10 @@ def backfill_embeddings(
                         spec.section_name,
                         spec.chunk_index,
                         provider.model_id,
-                        len(vector),
+                        dims,
                         spec.content_hash,
                         spec.chunk_text,
-                        pack_vector(vector),
+                        blob,
                     )
                 )
                 embedded_doc_ids.add(doc_id)
@@ -498,6 +507,7 @@ def search_vectors(
             d.path,
             d.tags,
             e.section_name,
+            e.chunk_index,
             e.chunk_text,
             e.vector
         FROM embeddings e
@@ -531,7 +541,13 @@ def search_vectors(
 
     results: list[SearchResult] = []
     for doc_id, hits in per_doc_hits.items():
-        hits.sort(key=lambda item: (-item[0], str(item[1]["section_name"])))
+        hits.sort(
+            key=lambda item: (
+                -item[0],
+                str(item[1]["section_name"]),
+                int(item[1]["chunk_index"]),
+            )
+        )
         best_score, best_row = hits[0]
         section_cutoff = max(min_score, best_score - _SECONDARY_SECTION_MARGIN)
         matched_sections: list[str] = []

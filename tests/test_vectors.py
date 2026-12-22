@@ -77,6 +77,11 @@ class ChunkingAndSchemaV4Test(unittest.TestCase):
                 "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "shardmind.sqlite3"),
                 "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
                 "SHARDMIND_EMBEDDING_BACKEND": "none",
+                "SHARDMIND_EMBEDDING_MODEL": "",
+                "SHARDMIND_EMBEDDING_URL": "",
+                "SHARDMIND_EMBEDDING_DIMENSIONS": "",
+                "SHARDMIND_EMBEDDING_IDLE_SECONDS": "",
+                "SHARDMIND_MIN_SEMANTIC_SCORE": "",
             },
             clear=False,
         )
@@ -86,6 +91,8 @@ class ChunkingAndSchemaV4Test(unittest.TestCase):
     def test_split_section_text_windowing_and_boundaries(self) -> None:
         short = "Single short paragraph."
         self.assertEqual(split_section_text(short, max_chars=100), [short])
+        self.assertEqual(split_section_text("hello", max_chunks=0), [])
+        self.assertEqual(split_section_text("hello", max_chars=0), [])
 
         long_text = " ".join(f"sentence{i} has content." for i in range(40))
         windows = split_section_text(long_text, max_chars=150, overlap=30, max_chunks=5)
@@ -212,6 +219,12 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
                 "SHARDMIND_VAULT_PATH": str(self.root / "vault"),
                 "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "shardmind.sqlite3"),
                 "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+                "SHARDMIND_EMBEDDING_BACKEND": "none",
+                "SHARDMIND_EMBEDDING_MODEL": "",
+                "SHARDMIND_EMBEDDING_URL": "",
+                "SHARDMIND_EMBEDDING_DIMENSIONS": "",
+                "SHARDMIND_EMBEDDING_IDLE_SECONDS": "",
+                "SHARDMIND_MIN_SEMANTIC_SCORE": "",
             },
             clear=False,
         )
@@ -440,6 +453,81 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
             min_score=0.05,
         )
         self.assertEqual([h.id for h in hits], [note.id])
+
+    def test_malformed_provider_vectors_do_not_break_writes_or_sync(self) -> None:
+        class _BadVectorProvider:
+            def __init__(self, payload: list[list[float]]) -> None:
+                self._payload = payload
+
+            @property
+            def backend_name(self) -> str:
+                return "bad"
+
+            @property
+            def model_id(self) -> str:
+                return "bad-v1"
+
+            @property
+            def dimensions(self) -> int | None:
+                return None
+
+            def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+                _ = texts
+                return self._payload
+
+            def embed_query(self, text: str) -> list[float]:
+                _ = text
+                return [1.0, 0.0]
+
+            def close(self) -> None:
+                return None
+
+        for label, bad_payload in (
+            ("empty", [[]]),
+            ("nan", [[float("nan"), 1.0]]),
+            ("ragged", [[1.0, 0.0], [1.0, 0.0, 0.0]]),
+        ):
+            with self.subTest(case=label):
+                self.runtime.index.embedding_provider = _BadVectorProvider(bad_payload)
+                note, _ = self.runtime.vault.create_note(
+                    title=f"Safe {label}",
+                    content="First paragraph" if label != "ragged" else "Body",
+                )
+                self.assertIsNotNone(self.runtime.index.get_path(note.id))
+                report = self.runtime.vault.sync_index()
+                self.assertEqual(report["embedding_errors"], 1)
+
+    def test_search_vectors_tie_breaks_by_chunk_index(self) -> None:
+        import struct
+
+        note, _ = self.runtime.vault.create_note(
+            title="Tie Note",
+            content="Single content body.",
+        )
+        conn = self.runtime.index.connection
+        assert conn is not None
+        unit_blob = struct.pack("<128f", *([1.0] + [0.0] * 127))
+        with conn:
+            conn.execute(
+                "DELETE FROM embeddings WHERE document_id = ? AND model_id = ?",
+                (note.id, "model-a"),
+            )
+            conn.executemany(
+                """
+                INSERT INTO embeddings(
+                    document_id, section_name, chunk_index, model_id,
+                    dims, content_hash, chunk_text, vector
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (note.id, "Content", 2, "model-a", 128, "h2", "second chunk", unit_blob),
+                    (note.id, "Content", 0, "model-a", 128, "h0", "first chunk", unit_blob),
+                ],
+            )
+        hits = search_vectors(conn, [1.0] + [0.0] * 127, "model-a", min_score=0.5)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].snippet, "first chunk")
 
 
 if __name__ == "__main__":

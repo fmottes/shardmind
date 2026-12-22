@@ -27,6 +27,12 @@ class MCPToolsTest(unittest.TestCase):
                 "SHARDMIND_VAULT_PATH": str(self.root / "vault"),
                 "SHARDMIND_SQLITE_PATH": str(self.root / "var" / "shardmind.sqlite3"),
                 "SHARDMIND_SHARED_PATH": str(PROJECT_ROOT / "shared"),
+                "SHARDMIND_EMBEDDING_BACKEND": "none",
+                "SHARDMIND_EMBEDDING_MODEL": "",
+                "SHARDMIND_EMBEDDING_URL": "",
+                "SHARDMIND_EMBEDDING_DIMENSIONS": "",
+                "SHARDMIND_EMBEDDING_IDLE_SECONDS": "",
+                "SHARDMIND_MIN_SEMANTIC_SCORE": "",
             },
             clear=False,
         )

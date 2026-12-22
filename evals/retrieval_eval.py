@@ -107,17 +107,26 @@ def run_retrieval_eval(
     query_seconds = 0.0
     with tempfile.TemporaryDirectory() as tempdir:
         root = Path(tempdir)
-        env_patch: dict[str, str] = {
-            "SHARDMIND_VAULT_PATH": str(root / "vault"),
-            "SHARDMIND_SQLITE_PATH": str(root / "index.sqlite3"),
-            "SHARDMIND_EMBEDDING_BACKEND": embedding_backend,
-            "SHARDMIND_EMBEDDING_MODEL": embedding_model,
-            "SHARDMIND_EMBEDDING_URL": embedding_url,
-            "SHARDMIND_MIN_SEMANTIC_SCORE": (
-                "" if min_semantic_score is None else str(min_semantic_score)
-            ),
-        }
-        with patch.dict(os.environ, env_patch, clear=False):
+        clean_env = os.environ.copy()
+        clean_env.pop("SHARDMIND_EMBEDDING_QUERY_PREFIX", None)
+        clean_env.pop("SHARDMIND_EMBEDDING_DOCUMENT_PREFIX", None)
+        clean_env.update(
+            {
+                "SHARDMIND_VAULT_PATH": str(root / "vault"),
+                "SHARDMIND_SQLITE_PATH": str(root / "index.sqlite3"),
+                "SHARDMIND_EMBEDDING_BACKEND": embedding_backend,
+                "SHARDMIND_EMBEDDING_MODEL": embedding_model,
+                "SHARDMIND_EMBEDDING_URL": embedding_url,
+                "SHARDMIND_EMBEDDING_API_KEY": "",
+                "SHARDMIND_EMBEDDING_CACHE_DIR": "",
+                "SHARDMIND_EMBEDDING_IDLE_SECONDS": "",
+                "SHARDMIND_EMBEDDING_DIMENSIONS": "",
+                "SHARDMIND_MIN_SEMANTIC_SCORE": (
+                    "" if min_semantic_score is None else str(min_semantic_score)
+                ),
+            }
+        )
+        with patch.dict(os.environ, clean_env, clear=True):
             runtime = build_runtime()
             try:
                 t_index_start = time.perf_counter()
