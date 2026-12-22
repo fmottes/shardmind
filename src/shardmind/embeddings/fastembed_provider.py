@@ -21,7 +21,7 @@ from shardmind.embeddings.base import (
     EmbeddingError,
     EmbeddingUnavailableError,
     default_model_prefixes,
-    normalize_vector,
+    normalize_vector_batch,
     unpack_vector,
 )
 
@@ -170,7 +170,14 @@ class FastEmbedEmbeddingProvider:
         model = self._load_model_locked()
         try:
             raw_iter: Iterable[Any] = model.embed(texts)
-            return self._convert_vectors(list(raw_iter))
+            vectors = normalize_vector_batch(
+                list(raw_iter),
+                dimensions=self._requested_dimensions,
+                truncate=True,
+            )
+            if vectors:
+                self._detected_dimensions = len(vectors[0])
+            return vectors
         except EmbeddingError:
             raise
         except Exception as exc:
@@ -329,21 +336,16 @@ class FastEmbedEmbeddingProvider:
                     worker.kill()
                     worker.wait(timeout=2.0)
 
-    def _convert_vectors(self, raw_vectors: Sequence[Any]) -> list[list[float]]:
-        converted: list[list[float]] = []
-        for raw in raw_vectors:
-            values = raw.tolist() if hasattr(raw, "tolist") else list(raw)
-            if self._requested_dimensions is not None:
-                if len(values) < self._requested_dimensions:
-                    raise EmbeddingError(
-                        f"Requested dimensions ({self._requested_dimensions}) exceed "
-                        f"model output dimensions ({len(values)})."
-                    )
-                values = values[: self._requested_dimensions]
-            normalized = normalize_vector(values)
-            self._detected_dimensions = len(normalized)
-            converted.append(normalized)
-        return converted
+    def _has_active_runtime_locked(self) -> bool:
+        if self._isolate_process:
+            return self._worker is not None and self._worker.poll() is None
+        return self._model is not None
+
+    def _schedule_unload_locked(self, delay: float) -> None:
+        timer = threading.Timer(delay, self._unload_if_idle)
+        timer.daemon = True
+        self._unload_timer = timer
+        timer.start()
 
     def _cancel_timer_locked(self) -> None:
         if self._unload_timer is not None:
@@ -353,35 +355,16 @@ class FastEmbedEmbeddingProvider:
     def _mark_used_locked(self) -> None:
         self._last_used = time.monotonic()
         self._cancel_timer_locked()
-        has_active = (
-            self._worker is not None and self._worker.poll() is None
-            if self._isolate_process
-            else self._model is not None
-        )
-        if self._idle_unload_seconds > 0 and not self._closed and has_active:
-            timer = threading.Timer(self._idle_unload_seconds, self._unload_if_idle)
-            timer.daemon = True
-            self._unload_timer = timer
-            timer.start()
+        if self._idle_unload_seconds > 0 and not self._closed and self._has_active_runtime_locked():
+            self._schedule_unload_locked(self._idle_unload_seconds)
 
     def _unload_if_idle(self) -> None:
         with self._lock:
             self._unload_timer = None
-            if self._closed:
-                return
-            has_active = (
-                self._worker is not None and self._worker.poll() is None
-                if self._isolate_process
-                else self._model is not None
-            )
-            if not has_active:
+            if self._closed or not self._has_active_runtime_locked():
                 return
             elapsed = time.monotonic() - self._last_used
             if elapsed >= self._idle_unload_seconds:
                 self._release_locked()
             else:
-                remaining = max(0.01, self._idle_unload_seconds - elapsed)
-                timer = threading.Timer(remaining, self._unload_if_idle)
-                timer.daemon = True
-                self._unload_timer = timer
-                timer.start()
+                self._schedule_unload_locked(max(0.01, self._idle_unload_seconds - elapsed))

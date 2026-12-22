@@ -10,7 +10,7 @@ import urllib.request
 from collections.abc import Sequence
 from typing import Any
 
-from shardmind.embeddings.base import EmbeddingError, normalize_vector
+from shardmind.embeddings.base import EmbeddingError, normalize_vector_batch
 
 
 def _normalize_embeddings_endpoint(base_url: str) -> str:
@@ -147,23 +147,11 @@ class OpenAICompatEmbeddingProvider:
             indexed_items.append((raw_index, item["embedding"]))
         indexed_items.sort(key=lambda pair: pair[0])
 
-        vectors: list[list[float]] = []
-        expected_dims: int | None = self._requested_dimensions
-        for _, raw_vector in indexed_items:
-            if any(isinstance(val, bool) for val in raw_vector):
-                raise EmbeddingError("Embedding vector contains boolean values.")
-            try:
-                normalized = normalize_vector([float(val) for val in raw_vector])
-            except (TypeError, ValueError) as exc:
-                raise EmbeddingError("Embedding vector contains non-numeric values.") from exc
-            if expected_dims is None:
-                expected_dims = len(normalized)
-            elif len(normalized) != expected_dims:
-                raise EmbeddingError(
-                    f"Embedding vector length mismatch: expected {expected_dims}, "
-                    f"got {len(normalized)}."
-                )
-            vectors.append(normalized)
-        if expected_dims is not None:
-            self._detected_dimensions = expected_dims
+        vectors = normalize_vector_batch(
+            [raw_vector for _, raw_vector in indexed_items],
+            dimensions=self._requested_dimensions,
+            truncate=False,
+        )
+        if vectors:
+            self._detected_dimensions = len(vectors[0])
         return vectors

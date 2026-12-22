@@ -8,6 +8,7 @@ from shardmind.embeddings.base import (
     default_model_prefixes,
     dot_product,
     normalize_vector,
+    normalize_vector_batch,
     pack_vector,
     unpack_vector,
 )
@@ -34,6 +35,7 @@ __all__ = [
     "default_model_prefixes",
     "dot_product",
     "normalize_vector",
+    "normalize_vector_batch",
     "pack_vector",
     "unpack_vector",
 ]

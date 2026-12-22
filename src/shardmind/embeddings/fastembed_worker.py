@@ -7,39 +7,19 @@ import base64
 import json
 import os
 import sys
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from typing import Any
 
-from shardmind.embeddings.base import EmbeddingError, normalize_vector, pack_vector
-
-
-def _convert_vectors(raw_vectors: Sequence[Any], dimensions: int | None) -> list[list[float]]:
-    converted: list[list[float]] = []
-    expected_dims: int | None = dimensions
-    for raw in raw_vectors:
-        values = raw.tolist() if hasattr(raw, "tolist") else list(raw)
-        if dimensions is not None:
-            if len(values) < dimensions:
-                raise EmbeddingError(
-                    f"Requested dimensions ({dimensions}) exceed "
-                    f"model output dimensions ({len(values)})."
-                )
-            values = values[:dimensions]
-        normalized = normalize_vector(values)
-        if expected_dims is None:
-            expected_dims = len(normalized)
-        elif len(normalized) != expected_dims:
-            raise EmbeddingError(
-                f"Embedding vector length mismatch: expected {expected_dims}, "
-                f"got {len(normalized)}."
-            )
-        converted.append(normalized)
-    return converted
+from shardmind.embeddings.base import EmbeddingError, normalize_vector_batch, pack_vector
 
 
 def _write_frame(protocol_out: Any, payload: dict[str, Any]) -> None:
     protocol_out.write(json.dumps(payload) + "\n")
     protocol_out.flush()
+
+
+def _write_error(protocol_out: Any, message: str, *, error_type: str = "error") -> None:
+    _write_frame(protocol_out, {"ok": False, "error_type": error_type, "message": message})
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -64,41 +44,28 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 request = json.loads(raw_line)
             except json.JSONDecodeError as exc:
-                _write_frame(
-                    protocol_out,
-                    {"ok": False, "error_type": "error", "message": f"Invalid JSON: {exc.msg}"},
-                )
+                _write_error(protocol_out, f"Invalid JSON: {exc.msg}")
+                continue
+            if not isinstance(request, dict):
+                _write_error(protocol_out, "Request must be a JSON object.")
                 continue
 
             op = request.get("op")
             if op == "shutdown":
                 break
             if op != "embed":
-                _write_frame(
-                    protocol_out,
-                    {"ok": False, "error_type": "error", "message": f"Unknown op: {op!r}"},
-                )
+                _write_error(protocol_out, f"Unknown op: {op!r}")
                 continue
 
             texts = request.get("texts")
             dimensions = request.get("dimensions")
-            if not isinstance(texts, list):
-                _write_frame(
-                    protocol_out,
-                    {"ok": False, "error_type": "error", "message": "'texts' must be a list."},
-                )
+            if not isinstance(texts, list) or not all(isinstance(item, str) for item in texts):
+                _write_error(protocol_out, "'texts' must be a list of strings.")
                 continue
             if dimensions is not None and (
                 isinstance(dimensions, bool) or not isinstance(dimensions, int) or dimensions <= 0
             ):
-                _write_frame(
-                    protocol_out,
-                    {
-                        "ok": False,
-                        "error_type": "error",
-                        "message": "'dimensions' must be a positive integer or null.",
-                    },
-                )
+                _write_error(protocol_out, "'dimensions' must be a positive integer or null.")
                 continue
             if not texts:
                 _write_frame(
@@ -116,7 +83,11 @@ def main(argv: list[str] | None = None) -> int:
                         kwargs["cache_dir"] = args.cache_dir
                     model = TextEmbedding(**kwargs)
                 raw_iter: Iterable[Any] = model.embed(texts)
-                vectors = _convert_vectors(list(raw_iter), dimensions)
+                vectors = normalize_vector_batch(
+                    list(raw_iter),
+                    dimensions=dimensions,
+                    truncate=True,
+                )
                 if len(vectors) != len(texts):
                     raise EmbeddingError(
                         f"FastEmbed returned {len(vectors)} vectors for {len(texts)} inputs."
@@ -128,24 +99,17 @@ def main(argv: list[str] | None = None) -> int:
                     protocol_out,
                     {"ok": True, "count": len(vectors), "dims": dims, "vectors_b64": encoded},
                 )
-            except ImportError as exc:
-                _write_frame(
+            except ImportError:
+                _write_error(
                     protocol_out,
-                    {
-                        "ok": False,
-                        "error_type": "unavailable",
-                        "message": (
-                            "fastembed is not installed. "
-                            "Install optional dependencies with: uv sync --extra semantic"
-                        ),
-                    },
+                    (
+                        "fastembed is not installed. "
+                        "Install optional dependencies with: uv sync --extra semantic"
+                    ),
+                    error_type="unavailable",
                 )
-                _ = exc
             except Exception as exc:
-                _write_frame(
-                    protocol_out,
-                    {"ok": False, "error_type": "error", "message": str(exc)},
-                )
+                _write_error(protocol_out, str(exc))
     except BrokenPipeError:
         return 0
     finally:

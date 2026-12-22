@@ -14,7 +14,7 @@ from shardmind.embeddings.base import (
     EmbeddingError,
     EmbeddingProvider,
     dot_product,
-    normalize_vector,
+    normalize_vector_batch,
     pack_vector,
     unpack_vector,
 )
@@ -35,6 +35,7 @@ EMBEDDING_MAX_CHUNKS_PER_SECTION = 32
 EMBEDDING_BATCH_SIZE = 64
 _SNIPPET_MAX_CHARS = 240
 _SECONDARY_SECTION_MARGIN = 0.05
+_SQL_IN_BATCH_SIZE = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,20 +76,89 @@ def _make_snippet(text: str, max_chars: int = _SNIPPET_MAX_CHARS) -> str:
     return collapsed[: max_chars - 3].rstrip() + "..."
 
 
-def _prepare_packed_vectors(vectors: Sequence[Sequence[float]]) -> list[tuple[int, bytes]]:
-    packed: list[tuple[int, bytes]] = []
-    expected_dims: int | None = None
-    for vector in vectors:
-        normalized = normalize_vector(vector)
-        dims = len(normalized)
-        if expected_dims is None:
-            expected_dims = dims
-        elif dims != expected_dims:
-            raise EmbeddingError(
-                f"Embedding vector length mismatch: expected {expected_dims}, got {dims}."
+def _find_missing_specs(
+    specs: Sequence[EmbeddingChunkSpec],
+    existing_map: dict[tuple[str, int], tuple[str, int]],
+    expected_dims: int | None,
+) -> list[EmbeddingChunkSpec]:
+    missing: list[EmbeddingChunkSpec] = []
+    for spec in specs:
+        existing = existing_map.get((spec.section_name, spec.chunk_index))
+        if existing is None:
+            missing.append(spec)
+            continue
+        existing_hash, existing_dims = existing
+        if existing_hash != spec.content_hash:
+            missing.append(spec)
+        elif expected_dims is not None and existing_dims != expected_dims:
+            missing.append(spec)
+    return missing
+
+
+def _embed_and_pack(
+    provider: EmbeddingProvider,
+    specs: Sequence[EmbeddingChunkSpec],
+    *,
+    error_context: str,
+) -> list[tuple[int, bytes]]:
+    vectors = provider.embed_documents([spec.embed_text for spec in specs])
+    if len(vectors) != len(specs):
+        raise EmbeddingError(
+            f"{error_context} count mismatch: expected {len(specs)}, got {len(vectors)}."
+        )
+    normalized_batch = normalize_vector_batch(vectors)
+    return [(len(vec), pack_vector(vec)) for vec in normalized_batch]
+
+
+def _upsert_embedding_rows(
+    connection: sqlite3.Connection,
+    model_id: str,
+    items: Sequence[tuple[str, EmbeddingChunkSpec]],
+    packed_vectors: Sequence[tuple[int, bytes]],
+) -> tuple[set[str], int]:
+    candidate_doc_ids = sorted({doc_id for doc_id, _ in items})
+    live_docs: set[str] = set()
+    embedded_doc_ids: set[str] = set()
+    with connection:
+        for start in range(0, len(candidate_doc_ids), _SQL_IN_BATCH_SIZE):
+            id_batch = candidate_doc_ids[start : start + _SQL_IN_BATCH_SIZE]
+            placeholders = ", ".join(["?"] * len(id_batch))
+            live_docs.update(
+                str(row[0])
+                for row in connection.execute(
+                    f"SELECT id FROM documents WHERE id IN ({placeholders})",
+                    id_batch,
+                ).fetchall()
             )
-        packed.append((dims, pack_vector(normalized)))
-    return packed
+        rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
+        for (doc_id, spec), (dims, blob) in zip(items, packed_vectors, strict=True):
+            if doc_id not in live_docs:
+                continue
+            rows_to_upsert.append(
+                (
+                    doc_id,
+                    spec.section_name,
+                    spec.chunk_index,
+                    model_id,
+                    dims,
+                    spec.content_hash,
+                    spec.chunk_text,
+                    blob,
+                )
+            )
+            embedded_doc_ids.add(doc_id)
+        if rows_to_upsert:
+            connection.executemany(
+                """
+                INSERT OR REPLACE INTO embeddings(
+                    document_id, section_name, chunk_index, model_id,
+                    dims, content_hash, chunk_text, vector
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows_to_upsert,
+            )
+    return embedded_doc_ids, len(rows_to_upsert)
 
 
 def split_section_text(
@@ -236,76 +306,26 @@ def sync_document_embeddings(
         """,
         (document_id, provider.model_id),
     ).fetchall()
-    existing_map = {
-        (str(row["section_name"]), int(row["chunk_index"])): (
-            str(row["content_hash"]),
-            int(row["dims"]),
-        )
-        for row in existing_rows
-    }
-    expected_dims = provider.dimensions
-    missing: list[EmbeddingChunkSpec] = []
-    for spec in specs:
-        key = (spec.section_name, spec.chunk_index)
-        existing = existing_map.get(key)
-        if existing is None:
-            missing.append(spec)
-            continue
-        existing_hash, existing_dims = existing
-        if existing_hash != spec.content_hash:
-            missing.append(spec)
-        elif expected_dims is not None and existing_dims != expected_dims:
-            missing.append(spec)
-
+    existing_map = {(str(row[0]), int(row[1])): (str(row[2]), int(row[3])) for row in existing_rows}
+    missing = _find_missing_specs(specs, existing_map, provider.dimensions)
     if not missing:
         return report
 
     try:
-        vectors = provider.embed_documents([spec.embed_text for spec in missing])
-        if len(vectors) != len(missing):
-            raise EmbeddingError(
-                f"Embedding count mismatch: expected {len(missing)}, got {len(vectors)}."
-            )
-        packed_vectors = _prepare_packed_vectors(vectors)
+        packed_vectors = _embed_and_pack(provider, missing, error_context="Embedding")
     except EmbeddingError as exc:
         LOGGER.warning("Embedding failed for document %s: %s", document_id, exc)
         report.embedding_errors = 1
         return report
 
-    rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
-    for spec, (dims, blob) in zip(missing, packed_vectors, strict=True):
-        rows_to_upsert.append(
-            (
-                document_id,
-                spec.section_name,
-                spec.chunk_index,
-                provider.model_id,
-                dims,
-                spec.content_hash,
-                spec.chunk_text,
-                blob,
-            )
-        )
-
-    with connection:
-        still_exists = connection.execute(
-            "SELECT 1 FROM documents WHERE id = ?",
-            (document_id,),
-        ).fetchone()
-        if still_exists is None:
-            return report
-        connection.executemany(
-            """
-            INSERT OR REPLACE INTO embeddings(
-                document_id, section_name, chunk_index, model_id,
-                dims, content_hash, chunk_text, vector
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            rows_to_upsert,
-        )
-    report.embedded_documents = 1
-    report.embedded_chunks = len(rows_to_upsert)
+    embedded_doc_ids, chunk_count = _upsert_embedding_rows(
+        connection,
+        provider.model_id,
+        [(document_id, spec) for spec in missing],
+        packed_vectors,
+    )
+    report.embedded_documents = len(embedded_doc_ids)
+    report.embedded_chunks = chunk_count
     return report
 
 
@@ -316,6 +336,8 @@ def backfill_embeddings(
     batch_size: int = EMBEDDING_BATCH_SIZE,
 ) -> EmbeddingSyncReport:
     """Batch-backfill missing or stale embeddings across all indexed documents."""
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive.")
     if provider is None:
         return EmbeddingSyncReport(embedding_backend="none", embedding_model="")
 
@@ -328,9 +350,7 @@ def backfill_embeddings(
     for row in connection.execute(
         "SELECT document_id, section_name, content FROM chunks ORDER BY chunk_id"
     ).fetchall():
-        chunks_by_doc.setdefault(str(row["document_id"]), []).append(
-            (str(row["section_name"]), str(row["content"]))
-        )
+        chunks_by_doc.setdefault(str(row[0]), []).append((str(row[1]), str(row[2])))
 
     existing_by_doc: dict[str, dict[tuple[str, int], tuple[str, int]]] = {}
     for row in connection.execute(
@@ -341,35 +361,27 @@ def backfill_embeddings(
         """,
         (provider.model_id,),
     ).fetchall():
-        doc_id = str(row["document_id"])
-        existing_by_doc.setdefault(doc_id, {})[
-            (str(row["section_name"]), int(row["chunk_index"]))
-        ] = (str(row["content_hash"]), int(row["dims"]))
+        existing_by_doc.setdefault(str(row[0]), {})[(str(row[1]), int(row[2]))] = (
+            str(row[3]),
+            int(row[4]),
+        )
 
     expected_dims = provider.dimensions
     stale_deletes: list[tuple[str, str, int, str]] = []
     missing_items: list[tuple[str, EmbeddingChunkSpec]] = []
 
     for doc_row in doc_rows:
-        doc_id = str(doc_row["id"])
-        doc_type = str(doc_row["type"])
-        title = str(doc_row["title"])
-        specs = build_embedding_chunks(title, doc_type, chunks_by_doc.get(doc_id, []))
+        doc_id = str(doc_row[0])
+        specs = build_embedding_chunks(
+            str(doc_row[2]), str(doc_row[1]), chunks_by_doc.get(doc_id, [])
+        )
         valid_keys = {(spec.section_name, spec.chunk_index, spec.content_hash) for spec in specs}
         existing_map = existing_by_doc.get(doc_id, {})
         for (sec_name, chunk_idx), (existing_hash, _) in existing_map.items():
             if (sec_name, chunk_idx, existing_hash) not in valid_keys:
                 stale_deletes.append((doc_id, sec_name, chunk_idx, provider.model_id))
-        for spec in specs:
-            existing = existing_map.get((spec.section_name, spec.chunk_index))
-            if existing is None:
-                missing_items.append((doc_id, spec))
-                continue
-            existing_hash, existing_dims = existing
-            if existing_hash != spec.content_hash:
-                missing_items.append((doc_id, spec))
-            elif expected_dims is not None and existing_dims != expected_dims:
-                missing_items.append((doc_id, spec))
+        for spec in _find_missing_specs(specs, existing_map, expected_dims):
+            missing_items.append((doc_id, spec))
 
     if stale_deletes:
         with connection:
@@ -388,56 +400,24 @@ def backfill_embeddings(
     for start in range(0, len(missing_items), batch_size):
         batch = missing_items[start : start + batch_size]
         try:
-            vectors = provider.embed_documents([spec.embed_text for _, spec in batch])
-            if len(vectors) != len(batch):
-                raise EmbeddingError(
-                    f"Embedding backfill count mismatch: expected {len(batch)}, got {len(vectors)}."
-                )
-            packed_vectors = _prepare_packed_vectors(vectors)
+            packed_vectors = _embed_and_pack(
+                provider,
+                [spec for _, spec in batch],
+                error_context="Embedding backfill",
+            )
         except EmbeddingError as exc:
             LOGGER.warning("Embedding backfill failed at offset %d: %s", start, exc)
             report.embedding_errors += 1
             break
 
-        batch_doc_ids = sorted({doc_id for doc_id, _ in batch})
-        placeholders = ", ".join(["?"] * len(batch_doc_ids))
-        with connection:
-            live_docs = {
-                str(row["id"])
-                for row in connection.execute(
-                    f"SELECT id FROM documents WHERE id IN ({placeholders})",
-                    batch_doc_ids,
-                ).fetchall()
-            }
-            rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
-            for (doc_id, spec), (dims, blob) in zip(batch, packed_vectors, strict=True):
-                if doc_id not in live_docs:
-                    continue
-                rows_to_upsert.append(
-                    (
-                        doc_id,
-                        spec.section_name,
-                        spec.chunk_index,
-                        provider.model_id,
-                        dims,
-                        spec.content_hash,
-                        spec.chunk_text,
-                        blob,
-                    )
-                )
-                embedded_doc_ids.add(doc_id)
-            if rows_to_upsert:
-                connection.executemany(
-                    """
-                    INSERT OR REPLACE INTO embeddings(
-                        document_id, section_name, chunk_index, model_id,
-                        dims, content_hash, chunk_text, vector
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_upsert,
-                )
-                report.embedded_chunks += len(rows_to_upsert)
+        batch_doc_ids, chunk_count = _upsert_embedding_rows(
+            connection,
+            provider.model_id,
+            batch,
+            packed_vectors,
+        )
+        embedded_doc_ids.update(batch_doc_ids)
+        report.embedded_chunks += chunk_count
 
     report.embedded_documents = len(embedded_doc_ids)
     return report
@@ -465,7 +445,8 @@ def _score_blobs_against_query(
         matrix = np.frombuffer(b"".join(blobs), dtype="<f4").reshape(len(blobs), dims)
         q_arr = np.asarray(query_vector, dtype="<f4")
         scores: Any = matrix @ q_arr
-        return [float(val) for val in scores.tolist()]
+        scores_list: list[float] = scores.tolist()
+        return scores_list
     except ImportError:
         return [dot_product(unpack_vector(blob, dims), query_vector) for blob in blobs]
 
@@ -498,76 +479,101 @@ def search_vectors(
         year_min=year_min,
         year_max=year_max,
     )
-    where_clause = f"AND {' AND '.join(filters)}" if filters else ""
-    sql = f"""
-        SELECT
-            d.id,
-            d.type,
-            d.title,
-            d.path,
-            d.tags,
-            e.section_name,
-            e.chunk_index,
-            e.chunk_text,
-            e.vector
-        FROM embeddings e
-        JOIN documents d ON d.id = e.document_id
-        WHERE e.model_id = ? AND e.dims = ?
-        {where_clause}
-    """
+    if filters:
+        where_clause = " AND ".join(filters)
+        sql = f"""
+            SELECT e.document_id, e.section_name, e.chunk_index, e.vector
+            FROM embeddings e
+            JOIN documents d ON d.id = e.document_id
+            WHERE e.model_id = ? AND e.dims = ? AND {where_clause}
+        """
+    else:
+        sql = """
+            SELECT e.document_id, e.section_name, e.chunk_index, e.vector
+            FROM embeddings e
+            WHERE e.model_id = ? AND e.dims = ?
+        """
     rows = connection.execute(sql, [model_id, dims, *filter_params]).fetchall()
     if not rows:
         return []
 
     expected_bytes = dims * 4
-    valid_rows: list[sqlite3.Row] = []
+    valid_meta: list[tuple[str, str, int]] = []
     valid_blobs: list[bytes] = []
     for row in rows:
-        blob = row["vector"]
-        if isinstance(blob, (bytes, bytearray)) and len(blob) == expected_bytes:
-            valid_rows.append(row)
+        blob = row[3]
+        if type(blob) is bytes and len(blob) == expected_bytes:
+            valid_meta.append((str(row[0]), str(row[1]), int(row[2])))
+            valid_blobs.append(blob)
+        elif isinstance(blob, bytearray) and len(blob) == expected_bytes:
+            valid_meta.append((str(row[0]), str(row[1]), int(row[2])))
             valid_blobs.append(bytes(blob))
-    if not valid_rows:
+    if not valid_meta:
         return []
 
     scores = _score_blobs_against_query(valid_blobs, query_vector)
 
-    per_doc_hits: dict[str, list[tuple[float, sqlite3.Row]]] = {}
-    for row, score in zip(valid_rows, scores, strict=True):
+    per_doc_hits: dict[str, list[tuple[float, str, int]]] = {}
+    for (doc_id, sec_name, chunk_idx), score in zip(valid_meta, scores, strict=True):
         if not math.isfinite(score) or score < min_score:
             continue
-        doc_id = str(row["id"])
-        per_doc_hits.setdefault(doc_id, []).append((score, row))
+        per_doc_hits.setdefault(doc_id, []).append((score, sec_name, chunk_idx))
+    if not per_doc_hits:
+        return []
 
-    results: list[SearchResult] = []
+    ranked_docs: list[tuple[float, str, str, int, list[str]]] = []
     for doc_id, hits in per_doc_hits.items():
-        hits.sort(
-            key=lambda item: (
-                -item[0],
-                str(item[1]["section_name"]),
-                int(item[1]["chunk_index"]),
-            )
-        )
-        best_score, best_row = hits[0]
+        hits.sort(key=lambda item: (-item[0], item[1], item[2]))
+        best_score, best_section, best_chunk_idx = hits[0]
         section_cutoff = max(min_score, best_score - _SECONDARY_SECTION_MARGIN)
         matched_sections: list[str] = []
-        for score, hit_row in hits:
+        for score, sec, _ in hits:
             if score < section_cutoff:
-                continue
-            sec = str(hit_row["section_name"])
+                break
             if sec not in matched_sections:
                 matched_sections.append(sec)
+        ranked_docs.append((best_score, doc_id, best_section, best_chunk_idx, matched_sections))
+    ranked_docs.sort(key=lambda item: (-item[0], item[1]))
+    top_docs = ranked_docs[:top_k]
+
+    top_doc_ids = [item[1] for item in top_docs]
+    doc_meta: dict[str, tuple[str, str, str, str]] = {}
+    chunk_texts: dict[tuple[str, str, int], str] = {}
+    for start in range(0, len(top_doc_ids), _SQL_IN_BATCH_SIZE):
+        id_batch = top_doc_ids[start : start + _SQL_IN_BATCH_SIZE]
+        placeholders = ", ".join(["?"] * len(id_batch))
+        for row in connection.execute(
+            f"SELECT id, type, title, path, tags FROM documents WHERE id IN ({placeholders})",
+            id_batch,
+        ).fetchall():
+            doc_meta[str(row[0])] = (str(row[1]), str(row[2]), str(row[3]), str(row[4]))
+        for row in connection.execute(
+            f"""
+            SELECT document_id, section_name, chunk_index, chunk_text
+            FROM embeddings
+            WHERE model_id = ? AND dims = ? AND document_id IN ({placeholders})
+            """,
+            [model_id, dims, *id_batch],
+        ).fetchall():
+            chunk_texts[(str(row[0]), str(row[1]), int(row[2]))] = str(row[3])
+
+    results: list[SearchResult] = []
+    for best_score, doc_id, best_section, best_chunk_idx, matched_sections in top_docs:
+        meta = doc_meta.get(doc_id)
+        if meta is None:
+            continue
+        doc_type, title, path, tags_encoded = meta
+        snippet_text = chunk_texts.get((doc_id, best_section, best_chunk_idx), "")
         results.append(
             SearchResult(
                 id=doc_id,
-                type=str(best_row["type"]),
-                title=str(best_row["title"]),
-                path=str(best_row["path"]),
+                type=doc_type,
+                title=title,
+                path=path,
                 score=float(best_score),
                 matched_sections=matched_sections,
-                snippet=_make_snippet(str(best_row["chunk_text"])),
-                tags=decode_tags(str(best_row["tags"])),
+                snippet=_make_snippet(snippet_text),
+                tags=decode_tags(tags_encoded),
             )
         )
-    results.sort(key=lambda item: (-item.score, item.id))
-    return results[:top_k]
+    return results

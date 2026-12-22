@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from collections.abc import Sequence
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 
 class EmbeddingError(RuntimeError):
@@ -46,7 +46,10 @@ def normalize_vector(values: Sequence[float]) -> list[float]:
     for value in values:
         if isinstance(value, bool):
             raise EmbeddingError("Embedding vector contains boolean values.")
-        item = float(value)
+        try:
+            item = float(value)
+        except (TypeError, ValueError) as exc:
+            raise EmbeddingError("Embedding vector contains non-numeric values.") from exc
         if not math.isfinite(item):
             raise EmbeddingError("Embedding vector contains non-finite values.")
         floats.append(item)
@@ -55,6 +58,44 @@ def normalize_vector(values: Sequence[float]) -> list[float]:
         return [0.0] * len(floats)
     norm = math.sqrt(norm_sq)
     return [x / norm for x in floats]
+
+
+def normalize_vector_batch(
+    raw_vectors: Sequence[Any],
+    *,
+    dimensions: int | None = None,
+    truncate: bool = False,
+) -> list[list[float]]:
+    """Validate, optionally truncate, and L2-normalize a uniform-dimension batch of vectors."""
+    converted: list[list[float]] = []
+    expected_dims: int | None = dimensions
+    for raw in raw_vectors:
+        if hasattr(raw, "tolist"):
+            values = raw.tolist()
+        else:
+            try:
+                values = list(raw)
+            except TypeError as exc:
+                raise EmbeddingError("Embedding vector must be a sequence of numbers.") from exc
+        if not isinstance(values, list):
+            raise EmbeddingError("Embedding vector must be a 1D sequence of numbers.")
+        if dimensions is not None and truncate:
+            if len(values) < dimensions:
+                raise EmbeddingError(
+                    f"Requested dimensions ({dimensions}) exceed "
+                    f"model output dimensions ({len(values)})."
+                )
+            values = values[:dimensions]
+        normalized = normalize_vector(values)
+        if expected_dims is None:
+            expected_dims = len(normalized)
+        elif len(normalized) != expected_dims:
+            raise EmbeddingError(
+                f"Embedding vector length mismatch: expected {expected_dims}, "
+                f"got {len(normalized)}."
+            )
+        converted.append(normalized)
+    return converted
 
 
 def pack_vector(vector: Sequence[float]) -> bytes:

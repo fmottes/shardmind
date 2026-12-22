@@ -292,48 +292,27 @@ def fuse_hybrid_results(
             semantic_weight / (k + r_sem) if r_sem else 0.0
         )
         score = raw / max_raw if max_raw > 0.0 else 0.0
-        if lex_entry is not None and sem_entry is not None:
-            lex_res = lex_entry[1]
-            sem_res = sem_entry[1]
-            merged_sections = list(lex_res.matched_sections)
-            for section in sem_res.matched_sections:
-                if section not in merged_sections:
-                    merged_sections.append(section)
-            chosen = SearchResult(
-                id=lex_res.id,
-                type=lex_res.type,
-                title=lex_res.title,
-                path=lex_res.path,
-                score=score,
-                matched_sections=merged_sections,
-                snippet=lex_res.snippet,
-                tags=list(lex_res.tags),
-            )
-        elif lex_entry is not None:
-            lex_res = lex_entry[1]
-            chosen = SearchResult(
-                id=lex_res.id,
-                type=lex_res.type,
-                title=lex_res.title,
-                path=lex_res.path,
-                score=score,
-                matched_sections=list(lex_res.matched_sections),
-                snippet=lex_res.snippet,
-                tags=list(lex_res.tags),
-            )
+        if lex_entry is not None:
+            primary = lex_entry[1]
+            merged_sections = list(primary.matched_sections)
+            if sem_entry is not None:
+                for section in sem_entry[1].matched_sections:
+                    if section not in merged_sections:
+                        merged_sections.append(section)
         else:
             assert sem_entry is not None
-            sem_res = sem_entry[1]
-            chosen = SearchResult(
-                id=sem_res.id,
-                type=sem_res.type,
-                title=sem_res.title,
-                path=sem_res.path,
-                score=score,
-                matched_sections=list(sem_res.matched_sections),
-                snippet=sem_res.snippet,
-                tags=list(sem_res.tags),
-            )
+            primary = sem_entry[1]
+            merged_sections = list(primary.matched_sections)
+        chosen = SearchResult(
+            id=primary.id,
+            type=primary.type,
+            title=primary.title,
+            path=primary.path,
+            score=score,
+            matched_sections=merged_sections,
+            snippet=primary.snippet,
+            tags=list(primary.tags),
+        )
         fused.append((score, r_lex or 10**9, r_sem or 10**9, doc_id, chosen))
 
     fused.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))

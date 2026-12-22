@@ -529,6 +529,77 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
         self.assertEqual(len(hits), 1)
         self.assertEqual(hits[0].snippet, "first chunk")
 
+    def test_search_vectors_two_phase_unfiltered_and_filtered_preserve_metadata(self) -> None:
+        import struct
+
+        card, _ = self.runtime.vault.create_paper_card(
+            title="Two Phase Paper",
+            tags=["alpha", "beta"],
+            status="reviewed",
+            year=2025,
+            sections={
+                "summary": "Primary summary chunk.",
+                "main_claims": "Secondary main claims chunk.",
+            },
+            relative_path="library/papers/two-phase.md",
+        )
+        conn = self.runtime.index.connection
+        assert conn is not None
+        best_vec = [1.0] + [0.0] * 127
+        # Cosine similarity 0.98 is within _SECONDARY_SECTION_MARGIN (0.05) of 1.0.
+        secondary_vec = [0.98, 0.198997487421324] + [0.0] * 126
+        best_blob = struct.pack("<128f", *best_vec)
+        secondary_blob = struct.pack("<128f", *secondary_vec)
+        with conn:
+            conn.execute(
+                "DELETE FROM embeddings WHERE document_id = ? AND model_id = ?",
+                (card.id, "model-a"),
+            )
+            conn.executemany(
+                """
+                INSERT INTO embeddings(
+                    document_id, section_name, chunk_index, model_id,
+                    dims, content_hash, chunk_text, vector
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (card.id, "Summary", 0, "model-a", 128, "hs", "Best summary text.", best_blob),
+                    (
+                        card.id,
+                        "Main claims",
+                        0,
+                        "model-a",
+                        128,
+                        "hm",
+                        "Secondary claims text.",
+                        secondary_blob,
+                    ),
+                ],
+            )
+        unfiltered = search_vectors(conn, best_vec, "model-a", min_score=0.5)
+        filtered = search_vectors(
+            conn,
+            best_vec,
+            "model-a",
+            object_types=["paper-card"],
+            tags=["alpha"],
+            min_score=0.5,
+        )
+        for result_set in (unfiltered, filtered):
+            self.assertEqual(len(result_set), 1)
+            hit = result_set[0]
+            self.assertEqual(hit.id, card.id)
+            self.assertEqual(hit.matched_sections, ["Summary", "Main claims"])
+            self.assertEqual(hit.snippet, "Best summary text.")
+            self.assertEqual(hit.tags, ["alpha", "beta"])
+
+    def test_backfill_rejects_non_positive_batch_size(self) -> None:
+        conn = self.runtime.index.connection
+        assert conn is not None
+        with self.assertRaises(ValueError):
+            backfill_embeddings(conn, self.provider, batch_size=0)
+
 
 if __name__ == "__main__":
     unittest.main()

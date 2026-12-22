@@ -496,21 +496,42 @@ class IndexService:
     ) -> tuple[list[SearchResult], SearchMode]:
         connection = self._require_connection()
         requested: SearchMode = search_mode or "hybrid"
-        if requested == "lexical":
-            results = search_documents(
+
+        def run_lexical(*, limit: int, start_offset: int) -> list[SearchResult]:
+            return search_documents(
                 connection,
                 query,
                 object_types=object_types,
                 path_scope=path_scope,
-                top_k=top_k,
+                top_k=limit,
                 tags=tags,
                 status=status,
                 year=year,
                 year_min=year_min,
                 year_max=year_max,
-                offset=offset,
+                offset=start_offset,
             )
-            return results, "lexical"
+
+        def run_semantic(*, limit: int) -> list[SearchResult]:
+            assert self.embedding_provider is not None
+            query_vector = self._embed_query_cached(query)
+            return search_vectors(
+                connection,
+                query_vector,
+                self.embedding_provider.model_id,
+                object_types=object_types,
+                path_scope=path_scope,
+                top_k=limit,
+                tags=tags,
+                status=status,
+                year=year,
+                year_min=year_min,
+                year_max=year_max,
+                min_score=self.effective_min_semantic_score(),
+            )
+
+        if requested == "lexical":
+            return run_lexical(limit=top_k, start_offset=offset), "lexical"
 
         if requested == "semantic":
             if self.embedding_provider is None:
@@ -521,91 +542,24 @@ class IndexService:
             if not query.strip():
                 return [], "semantic"
             try:
-                query_vector = self._embed_query_cached(query)
+                sem_hits = run_semantic(limit=top_k + offset)
             except EmbeddingError as exc:
                 raise EmbeddingsUnavailableError(f"Semantic search unavailable: {exc}") from exc
-            candidate_k = max(50, top_k + offset)
-            sem_hits = search_vectors(
-                connection,
-                query_vector,
-                self.embedding_provider.model_id,
-                object_types=object_types,
-                path_scope=path_scope,
-                top_k=candidate_k,
-                tags=tags,
-                status=status,
-                year=year,
-                year_min=year_min,
-                year_max=year_max,
-                min_score=self.effective_min_semantic_score(),
-            )
             return sem_hits[offset : offset + top_k], "semantic"
 
         if self.embedding_provider is None:
-            results = search_documents(
-                connection,
-                query,
-                object_types=object_types,
-                path_scope=path_scope,
-                top_k=top_k,
-                tags=tags,
-                status=status,
-                year=year,
-                year_min=year_min,
-                year_max=year_max,
-                offset=offset,
-            )
-            return results, "lexical"
+            return run_lexical(limit=top_k, start_offset=offset), "lexical"
 
         if not query.strip():
             return [], "hybrid"
 
         if not has_embeddings_for_model(connection, self.embedding_provider.model_id):
-            results = search_documents(
-                connection,
-                query,
-                object_types=object_types,
-                path_scope=path_scope,
-                top_k=top_k,
-                tags=tags,
-                status=status,
-                year=year,
-                year_min=year_min,
-                year_max=year_max,
-                offset=offset,
-            )
-            return results, "lexical"
+            return run_lexical(limit=top_k, start_offset=offset), "lexical"
 
         candidate_k = max(top_k + offset, min(500, (top_k + offset) * 3))
-        lexical_hits = search_documents(
-            connection,
-            query,
-            object_types=object_types,
-            path_scope=path_scope,
-            top_k=candidate_k,
-            tags=tags,
-            status=status,
-            year=year,
-            year_min=year_min,
-            year_max=year_max,
-            offset=0,
-        )
+        lexical_hits = run_lexical(limit=candidate_k, start_offset=0)
         try:
-            query_vector = self._embed_query_cached(query)
-            semantic_hits = search_vectors(
-                connection,
-                query_vector,
-                self.embedding_provider.model_id,
-                object_types=object_types,
-                path_scope=path_scope,
-                top_k=candidate_k,
-                tags=tags,
-                status=status,
-                year=year,
-                year_min=year_min,
-                year_max=year_max,
-                min_score=self.effective_min_semantic_score(),
-            )
+            semantic_hits = run_semantic(limit=candidate_k)
         except EmbeddingError as exc:
             LOGGER.warning("Semantic search unavailable; falling back to lexical: %s", exc)
             return lexical_hits[offset : offset + top_k], "lexical"

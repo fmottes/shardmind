@@ -28,6 +28,7 @@ from shardmind.embeddings import (
     default_model_prefixes,
     dot_product,
     normalize_vector,
+    normalize_vector_batch,
     pack_vector,
     unpack_vector,
 )
@@ -100,6 +101,28 @@ class VectorUtilsTest(unittest.TestCase):
             normalize_vector([float("inf"), 0.0])
         with self.assertRaises(EmbeddingError):
             normalize_vector([True, False])  # type: ignore[list-item]
+        with self.assertRaises(EmbeddingError):
+            normalize_vector(["not-a-number"])  # type: ignore[list-item]
+
+    def test_normalize_vector_batch_truncates_and_validates(self) -> None:
+        truncated = normalize_vector_batch([[3.0, 4.0, 9.0]], dimensions=2, truncate=True)
+        self.assertEqual(len(truncated), 1)
+        self.assertAlmostEqual(truncated[0][0], 0.6, places=6)
+        self.assertAlmostEqual(truncated[0][1], 0.8, places=6)
+
+        with self.assertRaises(EmbeddingError):
+            normalize_vector_batch([[1.0, 0.0], [1.0, 0.0, 0.0]])
+        with self.assertRaises(EmbeddingError):
+            normalize_vector_batch([[1.0]], dimensions=2, truncate=True)
+        with self.assertRaises(EmbeddingError):
+            normalize_vector_batch([42])
+
+        class _ScalarArray:
+            def tolist(self) -> float:
+                return 3.14
+
+        with self.assertRaises(EmbeddingError):
+            normalize_vector_batch([_ScalarArray()])
 
     def test_dot_product_rejects_length_mismatch(self) -> None:
         with self.assertRaises(EmbeddingError):
@@ -353,6 +376,28 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
             with self.assertRaises(EmbeddingUnavailableError):
                 provider.embed_query("hello")
 
+    def test_in_process_rejects_ragged_batch_without_setting_dimensions(self) -> None:
+        class _RaggedTextEmbedding:
+            def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
+                _ = (model_name, cache_dir)
+
+            def embed(self, texts: list[str]) -> list[list[float]]:
+                _ = texts
+                return [[1.0, 0.0], [1.0, 0.0, 0.0]]
+
+        fake_mod = types.ModuleType("fastembed")
+        fake_mod.TextEmbedding = _RaggedTextEmbedding  # type: ignore[attr-defined]
+        provider = FastEmbedEmbeddingProvider(
+            model_name="fake/ragged",
+            idle_unload_seconds=0.0,
+            isolate_process=False,
+        )
+        self.addCleanup(provider.close)
+        with patch.dict(sys.modules, {"fastembed": fake_mod}):
+            with self.assertRaises(EmbeddingError):
+                provider.embed_documents(["a", "b"])
+        self.assertIsNone(provider.dimensions)
+
     def test_isolated_worker_round_trip_noise_safety_and_idle_exit(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             stub_dir = Path(tempdir)
@@ -487,6 +532,56 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 assert provider._worker is not None  # noqa: SLF001
                 self.assertNotEqual(provider._worker.pid, first_pid)  # noqa: SLF001
                 provider.close()
+
+    def test_isolated_worker_handles_non_dict_json_and_continues(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            stub_dir = Path(tempdir)
+            (stub_dir / "fastembed.py").write_text(
+                "class TextEmbedding:\n"
+                "    def __init__(self, model_name, cache_dir=None):\n"
+                "        self.model_name = model_name\n"
+                "    def embed(self, texts):\n"
+                "        return [[3.0, 4.0] for _ in texts]\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{stub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(stub_dir)
+            )
+            worker_input = "\n".join(
+                [
+                    "[]",
+                    json.dumps({"op": "embed", "texts": [123], "dimensions": None}),
+                    json.dumps({"op": "embed", "texts": ["ok"], "dimensions": None}),
+                    json.dumps({"op": "shutdown"}),
+                ]
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "shardmind.embeddings.fastembed_worker",
+                    "--model",
+                    "fake/json-guard",
+                ],
+                input=worker_input + "\n",
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            frames = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(len(frames), 3)
+            self.assertFalse(frames[0]["ok"])
+            self.assertFalse(frames[1]["ok"])
+            self.assertTrue(frames[2]["ok"])
+            self.assertEqual(frames[2]["count"], 1)
+            self.assertEqual(frames[2]["dims"], 2)
 
 
 class SettingsAndFactoryTest(unittest.TestCase):
