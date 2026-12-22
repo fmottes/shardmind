@@ -45,6 +45,8 @@ containers or remote IDE sessions may run on another host. Run the client locall
 Keep the token enabled on shared machines. Without a token, local processes can invoke
 every tool, including writes and deletes. Host and Origin checks alone do not authenticate callers.
 
+- **Address already in use** — Check for a running background service before launching
+  another server. A port conflict stops startup before ShardMind opens the vault.
 - **Connection refused** — Check the server log, port and startup sync progress.
 - **401** — Check the bearer token. An unauthenticated `curl -i http://127.0.0.1:8765/mcp`
   should return 401 on a protected service.

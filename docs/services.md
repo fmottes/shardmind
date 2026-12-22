@@ -4,6 +4,9 @@ Complete [installation](install.md) first. Stop any foreground HTTP server on th
 Use a stable checkout path. Set vault, database and [embedding settings](embeddings.md) in
 the service environment. After setup, [connect clients](clients.md).
 
+If this checkout also serves FastEmbed, keep `--extra semantic` on `uv sync` and
+use `uv run --no-sync` for CLI commands to leave the service environment intact.
+
 ## macOS LaunchAgent
 
 From the checkout, run this once. It creates a private plist and generates a bearer token.
@@ -12,7 +15,7 @@ omit the SQLite override or set its matching database. Adjust `env` before runni
 The script refuses to overwrite an existing job file.
 
 ```bash
-uv run python - <<'PY'
+uv run --no-sync python - <<'PY'
 import os, plistlib, secrets
 from pathlib import Path
 

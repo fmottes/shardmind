@@ -33,6 +33,19 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 - Object-returning tools expose `note_title` or `paper_title` plus a `wikilink` file stem so MCP
   clients link using `[[file-stem]]` rather than frontmatter titles.
 
+## MCP transports
+
+- Both `shardmind-mcp` and `shardmind serve-mcp` default to `--transport stdio`.
+- `src/shardmind/mcp/http.py` implements `--transport streamable-http`. Reserve
+  `127.0.0.1:<port>` before opening the vault. Default endpoint is `http://127.0.0.1:8765/mcp`.
+  Keep SQLite creation, sync, tool calls and shutdown on one executor thread. Clients may
+  discover tools during startup sync. Vault operations queue behind it.
+- `--sync-interval` defaults to 60 seconds. Zero disables periodic HTTP sync.
+  Set `SHARDMIND_HTTP_TOKEN` for bearer authentication. Never log or commit the token.
+- `--transport stdio-bridge` forwards to the local HTTP server using the same port and
+  token. It opens no vault. Never automatically retry writes after a transport error.
+- See [HTTP setup](docs/http.md) and [service configuration](docs/services.md).
+
 ## MCP Tool Surface
 
 - Exported MCP tool names use underscores (`shardmind_*`); dotted aliases (`shardmind.*`) remain
@@ -72,7 +85,7 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 - **Incremental diffing & backfill:** Metadata edits and moves preserve existing vectors via
   `content_hash`. Automatic startup migration in `bootstrap.py` calls
   `index.rebuild(records, embed=False)` to keep `build_runtime()` fast for CLI commands and tests;
-  `mcp/main.py` (`run_server`) automatically runs `vault.sync_index()` synchronously before
+  the stdio entry point in `mcp/main.py` (`run_server`) automatically runs `vault.sync_index()` synchronously before
   `server.run()` so MCP users get zero-touch disk sync and embedding backfill on launch (no-op when
   embeddings are already current). `sync_index` and `reindex_all` batch-backfill missing/stale
   vectors directly from SQLite without re-parsing unchanged files.

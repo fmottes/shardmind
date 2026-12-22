@@ -9,6 +9,10 @@ cd shardmind
 uv sync --frozen
 ```
 
+For FastEmbed, use `uv sync --frozen --extra semantic` on every install or upgrade.
+A plain `uv sync` or `uv run --exact` can remove optional packages from a shared
+`.venv`. Use `uv run --no-sync shardmind ...` to run the installed CLI without changing it.
+
 ## Choose the vault
 
 The default is `~/Documents/ShardMind`. To use a different directory, set

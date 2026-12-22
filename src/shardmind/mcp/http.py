@@ -2,6 +2,7 @@
 
 import asyncio
 import hmac
+import socket
 from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, suppress
@@ -78,10 +79,22 @@ def bearer_auth(app: ASGIApp, token: str) -> ASGIApp:
 
 async def serve_http(port: int, interval: int, token: str | None) -> None:
     loop = asyncio.get_running_loop()
-    # Build, query, sync and close SQLite on the same thread, including after cancellation.
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault") as worker:
-        runtime = await loop.run_in_executor(worker, build_runtime)
+    # Reserve the port before opening the vault, including startup migrations.
+    try:
+        listener = socket.create_server((HOST, port))
+    except OSError as exc:
+        raise SystemExit(f"Cannot listen on {HOST}:{port}: {exc}") from exc
+
+    with listener, ThreadPoolExecutor(max_workers=1, thread_name_prefix="vault") as worker:
+        building = worker.submit(build_runtime)
+
+        def close_runtime() -> None:
+            # Queued on the same worker, even if startup was cancelled mid-build.
+            if not building.cancelled() and building.exception() is None:
+                building.result().close()
+
         try:
+            runtime = await asyncio.wrap_future(building)
             app = http_app(runtime.tools, worker, port, token)
             # Queue sync before any tool can run. Protocol negotiation and discovery
             # can proceed while the worker loads models or scans a large vault.
@@ -98,14 +111,14 @@ async def serve_http(port: int, interval: int, token: str | None) -> None:
             )
             task = asyncio.create_task(sync_periodically()) if interval else None
             try:
-                await uvicorn.Server(config).serve()
+                await uvicorn.Server(config).serve(sockets=[listener])
             finally:
                 if task:
                     task.cancel()
                     with suppress(asyncio.CancelledError):
                         await task
         finally:
-            await loop.run_in_executor(worker, runtime.close)
+            await loop.run_in_executor(worker, close_runtime)
 
 
 def bridge_server(client: httpx.AsyncClient, port: int) -> Server:

@@ -7,7 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 from mcp.shared.exceptions import McpError
@@ -29,6 +29,46 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             patch("sys.stderr"),
         ):
             main(["--transport", "streamable-http"])
+
+    async def test_busy_port_does_not_open_vault(self):
+        with (
+            patch("socket.create_server", side_effect=OSError("address in use")),
+            patch("shardmind.mcp.http.build_runtime") as build,
+        ):
+            with self.assertRaisesRegex(SystemExit, "127.0.0.1:8765.*address in use"):
+                await serve_http(8765, 0, None)
+            build.assert_not_called()
+
+    async def test_cancelled_build_closes_runtime_on_its_worker(self):
+        started = asyncio.Event()
+        finish = threading.Event()
+        loop = asyncio.get_running_loop()
+        threads = []
+        runtime = Mock()
+        runtime.close.side_effect = lambda: threads.append(threading.get_ident())
+
+        def build():
+            threads.append(threading.get_ident())
+            loop.call_soon_threadsafe(started.set)
+            finish.wait(timeout=3)
+            return runtime
+
+        with (
+            patch("socket.create_server") as bind,
+            patch("shardmind.mcp.http.build_runtime", build),
+            patch("shardmind.mcp.http.sync_vault") as sync,
+        ):
+            task = asyncio.create_task(serve_http(8765, 0, None))
+            await asyncio.wait_for(started.wait(), 2)
+            task.cancel()
+            finish.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            sync.assert_not_called()
+            bind.return_value.__exit__.assert_called_once()
+        runtime.close.assert_called_once_with()
+        self.assertEqual(threads, [threads[0], threads[0]])
+        self.assertNotEqual(threads[0], threading.get_ident())
 
     async def test_shared_runtime(self) -> None:
         with (
@@ -76,7 +116,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 runtime.vault.sync_index = track_sync
                 return runtime
 
-            async def exercise(server):
+            async def exercise(server, *, sockets):
+                self.assertEqual(sockets, [bind.return_value])
                 self.assertEqual(server.config.host, "127.0.0.1")
                 app = server.config.app
                 async with (
@@ -133,6 +174,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 rt.close()
             with (
+                patch("socket.create_server") as bind,
                 patch("shardmind.mcp.http.build_runtime", build),
                 patch("uvicorn.Server.serve", exercise),
             ):
