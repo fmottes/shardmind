@@ -144,6 +144,8 @@ class ReviewTests(unittest.TestCase):
     def test_migrate_v5_preserves_vectors_and_documents(self):
         r = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
         note, _ = r.vault.create_note("profile")
+        (self.v / "notes/plain.md").write_text("# Title")
+        r.vault.sync_index()
         conn = r.index.connection
         with conn:
             conn.execute("ALTER TABLE embeddings RENAME TO source")
@@ -152,7 +154,10 @@ class ReviewTests(unittest.TestCase):
             conn.execute("PRAGMA user_version=5")
         migrated = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
         self.assertIsNotNone(migrated.index.get_path(note.id))
-        self.assertEqual(migrated.vault.sync_index()["embedded_documents"], 0)
+        stats = migrated.vault.sync_index()
+        self.assertEqual(stats["embedded_documents"], 0)
+        self.assertEqual(stats["updated"], 1)
+        self.assertEqual(stats["unchanged"], 1)
         fields = {row[1] for row in conn.execute("pragma table_info(embeddings)") if row[5]}
         self.assertIn("profile", fields)
 

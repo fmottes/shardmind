@@ -297,6 +297,9 @@ def initialize_schema(connection: sqlite3.Connection, vault: str | None = None) 
                 f"INSERT INTO embeddings({columns}) SELECT {columns} FROM embeddings_v5"
             )
             connection.execute("DROP TABLE embeddings_v5")
+            # Reclassify previously external files and refresh inferred headings
+            # and tags on the next sync, retaining valid vectors by content hash.
+            connection.execute("UPDATE documents SET mtime_ns=-1 WHERE id GLOB 'external-*'")
         if vault:
             connection.execute("INSERT OR IGNORE INTO shardmind_settings VALUES (?)", (vault,))
         connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
