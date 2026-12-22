@@ -19,6 +19,16 @@ from shardmind.mcp.main import create_server, main
 
 
 class HttpTests(unittest.IsolatedAsyncioTestCase):
+    def test_default_port_and_override(self) -> None:
+        with (
+            patch("shardmind.mcp.http.serve_http") as serve,
+            patch.dict(os.environ, SHARDMIND_HTTP_TOKEN="test"),
+        ):
+            main(["--transport", "streamable-http"])
+            serve.assert_awaited_once_with(38457, 60, "test")
+            main(["--transport", "streamable-http", "--port", "19001"])
+            serve.assert_awaited_with(19001, 60, "test")
+
     def test_invalid_options(self) -> None:
         for args in (["--port", "65536"], ["--sync-interval", "-1"], ["--host", "0.0.0.0"]):
             with self.assertRaises(SystemExit), patch("sys.stderr"):
@@ -35,8 +45,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             patch("socket.create_server", side_effect=OSError("address in use")),
             patch("shardmind.mcp.http.build_runtime") as build,
         ):
-            with self.assertRaisesRegex(SystemExit, "127.0.0.1:8765.*address in use"):
-                await serve_http(8765, 0, None)
+            with self.assertRaisesRegex(SystemExit, "127.0.0.1:38457.*address in use"):
+                await serve_http(38457, 0, None)
             build.assert_not_called()
 
     async def test_cancelled_build_closes_runtime_on_its_worker(self):
@@ -58,7 +68,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             patch("shardmind.mcp.http.build_runtime", build),
             patch("shardmind.mcp.http.sync_vault") as sync,
         ):
-            task = asyncio.create_task(serve_http(8765, 0, None))
+            task = asyncio.create_task(serve_http(38457, 0, None))
             await asyncio.wait_for(started.wait(), 2)
             task.cancel()
             finish.set()
@@ -124,7 +134,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     app.router.lifespan_context(app),
                     httpx.AsyncClient(
                         transport=httpx.ASGITransport(app=app),
-                        base_url="http://127.0.0.1:8765",
+                        base_url="http://127.0.0.1:38457",
                         headers={"accept": "application/json, text/event-stream"},
                     ) as client,
                 ):
@@ -178,7 +188,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 patch("shardmind.mcp.http.build_runtime", build),
                 patch("uvicorn.Server.serve", exercise),
             ):
-                await serve_http(8765, 1, "test")
+                await serve_http(38457, 1, "test")
             self.assertEqual(threads, set(closed))
             self.assertEqual(len(closed), 1)
             self.assertNotIn(loop_thread, threads)
@@ -205,7 +215,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 transport=httpx.MockTransport(drop_response),
                 headers={"Authorization": "Bearer test"},
             ) as http,
-            create_connected_server_and_client_session(bridge_server(http, 8765)) as session,
+            create_connected_server_and_client_session(bridge_server(http, 38457)) as session,
         ):
             with self.assertRaisesRegex(McpError, "Cannot reach ShardMind"):
                 await session.list_tools()

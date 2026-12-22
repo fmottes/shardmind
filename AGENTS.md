@@ -37,7 +37,7 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 
 - Both `shardmind-mcp` and `shardmind serve-mcp` default to `--transport stdio`.
 - `src/shardmind/mcp/http.py` implements `--transport streamable-http`. Reserve
-  `127.0.0.1:<port>` before opening the vault. Default endpoint is `http://127.0.0.1:8765/mcp`.
+  `127.0.0.1:<port>` before opening the vault. Default endpoint is `http://127.0.0.1:38457/mcp`.
   Keep SQLite creation, sync, tool calls and shutdown on one executor thread. Clients may
   discover tools during startup sync. Vault operations queue behind it.
 - `--sync-interval` defaults to 60 seconds. Zero disables periodic HTTP sync.

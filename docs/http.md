@@ -5,6 +5,10 @@ SQLite connection and optional embedding provider across connected clients. Tool
 and sync run serially on one worker thread. A long backfill can delay other calls.
 The HTTP event loop remains available while that work runs.
 
+When upgrading from port `8765`, change your client URLs to port `38457` and restart
+the service and clients together. To keep the old URL, pass `--port 8765` to the HTTP
+server and any stdio bridges.
+
 ## Start in a terminal
 
 For a persistent setup, follow the [background service guide](services.md) instead.
@@ -29,7 +33,7 @@ secret from a private environment or service configuration. Never commit it.
 | Setting | Default | Effect |
 |---|---|---|
 | `--transport` | `stdio` | `streamable-http` starts the listener. `stdio-bridge` forwards to it. |
-| `--port` | `8765` | Port from 1 to 65535. Change it in every client and bridge too. |
+| `--port` | `38457` | Port from 1 to 65535. Change it in every client and bridge too. |
 | `--sync-interval` | `60` | Seconds after each HTTP sync before the next one. Zero disables periodic sync. |
 | `SHARDMIND_HTTP_TOKEN` | Unset | When set, requires a bearer token. Empty values are rejected. |
 
@@ -40,7 +44,7 @@ after manual edits, call `shardmind_sync_index`.
 
 ## Access and troubleshooting
 
-Use exactly `http://127.0.0.1:8765/mcp`. Only loopback is supported. Clients inside
+Use exactly `http://127.0.0.1:38457/mcp`. Only loopback is supported. Clients inside
 containers or remote IDE sessions may run on another host. Run the client locally.
 Keep the token enabled on shared machines. Without a token, local processes can invoke
 every tool, including writes and deletes. Host and Origin checks alone do not authenticate callers.
@@ -48,7 +52,7 @@ every tool, including writes and deletes. Host and Origin checks alone do not au
 - **Address already in use** — Check for a running background service before launching
   another server. A port conflict stops startup before ShardMind opens the vault.
 - **Connection refused** — Check the server log, port and startup sync progress.
-- **401** — Check the bearer token. An unauthenticated `curl -i http://127.0.0.1:8765/mcp`
+- **401** — Check the bearer token. An unauthenticated `curl -i http://127.0.0.1:38457/mcp`
   should return 401 on a protected service.
 - **421 or 403** — Use the exact numeric host and port. If supplied, Origin must match
   the server origin. Browser-based clients on other origins are unsupported.

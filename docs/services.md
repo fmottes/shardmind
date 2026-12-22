@@ -62,7 +62,7 @@ Check the listener and logs. If macOS asks for Documents access, allow the servi
 the vault. Keep the checkout and virtual environment at their configured paths.
 
 ```bash
-lsof -nP -iTCP:8765 -sTCP:LISTEN
+lsof -nP -iTCP:38457 -sTCP:LISTEN
 tail -n 30 "$HOME/Library/Logs/ShardMind/stderr.log"
 ```
 

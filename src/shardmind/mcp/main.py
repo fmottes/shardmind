@@ -120,7 +120,9 @@ def add_server_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--transport", choices=("stdio", "streamable-http", "stdio-bridge"), default="stdio"
     )
-    parser.add_argument("--port", type=int, default=8765, help="Loopback HTTP port (default 8765)")
+    parser.add_argument(
+        "--port", type=int, default=38457, help="Loopback HTTP port (default %(default)s)"
+    )
     parser.add_argument(
         "--sync-interval", type=int, default=60, help="Seconds between HTTP syncs (0 disables)"
     )

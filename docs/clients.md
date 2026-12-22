@@ -13,7 +13,7 @@ In `~/.codex/config.toml` replace the old command and remove its `.env` subsecti
 
 ```toml
 [mcp_servers.shardmind]
-url = "http://127.0.0.1:8765/mcp"
+url = "http://127.0.0.1:38457/mcp"
 http_headers = { Authorization = "Bearer YOUR_TOKEN" }
 ```
 
@@ -25,7 +25,7 @@ Merge into `~/.cursor/mcp.json`. See [Cursor's MCP guide](https://cursor.com/gui
 {
   "mcpServers": {
     "ShardMind": {
-      "url": "http://127.0.0.1:8765/mcp",
+      "url": "http://127.0.0.1:38457/mcp",
       "headers": {"Authorization": "Bearer YOUR_TOKEN"}
     }
   }
@@ -39,7 +39,7 @@ Use the same JSON as Cursor with `"type": "http"` inside the ShardMind entry in
 For a new user entry, [the CLI](https://code.claude.com/docs/en/mcp) also supports
 
 ```bash
-claude mcp add --transport http --scope user ShardMind http://127.0.0.1:8765/mcp \
+claude mcp add --transport http --scope user ShardMind http://127.0.0.1:38457/mcp \
   --header "Authorization: Bearer $SHARDMIND_HTTP_TOKEN"
 ```
 
@@ -55,7 +55,7 @@ Run **MCP: Open User Configuration** and merge the following into your
   "servers": {
     "ShardMind": {
       "type": "http",
-      "url": "http://127.0.0.1:8765/mcp",
+      "url": "http://127.0.0.1:38457/mcp",
       "headers": {"Authorization": "Bearer YOUR_TOKEN"}
     }
   }
@@ -73,7 +73,7 @@ calls to the shared server. It opens no index or embedding worker.
   "mcpServers": {
     "ShardMind": {
       "command": "/absolute/path/to/shardmind/.venv/bin/shardmind-mcp",
-      "args": ["--transport", "stdio-bridge", "--port", "8765"],
+      "args": ["--transport", "stdio-bridge", "--port", "38457"],
       "env": {"SHARDMIND_HTTP_TOKEN": "YOUR_TOKEN"}
     }
   }
