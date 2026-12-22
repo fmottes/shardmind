@@ -70,6 +70,7 @@ class IndexService:
         self,
         sqlite_path: Path,
         *,
+        vault_path: Path | None = None,
         embedding_provider: EmbeddingProvider | None = None,
         min_semantic_score: float | None = None,
     ):
@@ -80,13 +81,19 @@ class IndexService:
         self._query_vector_cache: OrderedDict[tuple[int, str, str], list[float]] = OrderedDict()
         self.needs_rebuild: bool = False
         self.connection: sqlite3.Connection | None = self._connect()
-        self._initialize()
+        try:
+            self.needs_rebuild = initialize_schema(
+                self._require_connection(), str(vault_path.resolve()) if vault_path else None
+            )
+            self._require_connection().execute("PRAGMA journal_mode = WAL")
+        except BaseException:
+            self.close()
+            raise
 
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.sqlite_path)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
-        connection.execute("PRAGMA journal_mode = WAL")
         connection.execute("PRAGMA busy_timeout = 5000")
         return connection
 
@@ -98,9 +105,6 @@ class IndexService:
             return
         self.connection.close()
         self.connection = None
-
-    def _initialize(self) -> None:
-        self.needs_rebuild = initialize_schema(self._require_connection())
 
     def reindex_note(
         self,

@@ -4,7 +4,66 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+APPLICATION_ID = 0x53484D44  # SHMD
+_LEGACY_COLUMNS = ("id", "type", "title", "path", "tags", "updated_at")
+_METADATA_COLUMNS = ("normalized_title", "url", "citekey", "status", "year", "mtime_ns", "size")
+
+
+def _check_database(connection: sqlite3.Connection, version: int, vault: str | None) -> str | None:
+    app_id = connection.execute("PRAGMA application_id").fetchone()[0]
+    if version > SCHEMA_VERSION or version < 0:
+        raise ValueError(f"Unsupported ShardMind index version {version}.")
+    if app_id == APPLICATION_ID:
+        row = connection.execute("SELECT vault FROM shardmind_settings").fetchone()
+        if row and vault and row[0] != vault:
+            raise ValueError("This index belongs to another vault. Set SHARDMIND_SQLITE_PATH.")
+        return str(row[0]) if row else vault
+    if app_id or version == SCHEMA_VERSION:
+        raise ValueError("SQLite database is not a ShardMind index.")
+    tables = {
+        r[0]
+        for r in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'"
+        )
+    }
+    if tables or version or connection.execute("SELECT 1 FROM sqlite_master").fetchone():
+        # Legacy indexes predate application_id. Require the exact historical layout.
+        cols = list(connection.execute("PRAGMA table_info(documents)"))
+        names = tuple(row[1] for row in cols)
+        v2 = _LEGACY_COLUMNS + _METADATA_COLUMNS
+        if (
+            names not in (_LEGACY_COLUMNS, v2, v2 + ("stem", "stem_fold"))
+            or cols[0][5] != 1
+            or any(row[2].upper() != "TEXT" for row in cols[:6])
+            or any(not row[3] for row in cols[1:6])
+            or any(
+                name
+                not in {
+                    "documents",
+                    "chunks",
+                    "embeddings",
+                    "links",
+                    "tags",
+                    "embedding_jobs",
+                    "chunks_fts",
+                    "chunks_fts_data",
+                    "chunks_fts_idx",
+                    "chunks_fts_docsize",
+                    "chunks_fts_config",
+                    "chunks_fts_content",
+                }
+                and not any(
+                    fk[2] in {"documents", "chunks"}
+                    for fk in connection.execute(
+                        f"PRAGMA foreign_key_list({_quote_identifier(name)})"
+                    )
+                )
+                for name in tables
+            )
+        ):
+            raise ValueError("Refusing to migrate an unrecognized SQLite database.")
+    return vault
 
 
 def _quote_identifier(name: str) -> str:
@@ -33,6 +92,9 @@ def drop_existing_schema(connection: sqlite3.Connection) -> None:
 
 
 CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS shardmind_settings (vault TEXT PRIMARY KEY NOT NULL)
+    """,
     """
     CREATE TABLE IF NOT EXISTS documents (
         id TEXT PRIMARY KEY,
@@ -120,6 +182,7 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         dims INTEGER NOT NULL,
         content_hash TEXT NOT NULL,
         chunk_text TEXT NOT NULL DEFAULT '',
+        profile TEXT NOT NULL DEFAULT '',
         vector BLOB NOT NULL,
         PRIMARY KEY (document_id, section_name, chunk_index, model_id),
         FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
@@ -186,7 +249,7 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def initialize_schema(connection: sqlite3.Connection) -> bool:
+def initialize_schema(connection: sqlite3.Connection, vault: str | None = None) -> bool:
     """Initialize or migrate the SQLite index schema; return True if rebuild is needed."""
     prev_isolation_level = connection.isolation_level
     needs_rebuild = False
@@ -199,6 +262,7 @@ def initialize_schema(connection: sqlite3.Connection) -> bool:
             fk_disabled = True
         connection.execute("BEGIN IMMEDIATE")
         current_version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        vault = _check_database(connection, current_version, vault)
         documents_exists = (
             connection.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='documents'"
@@ -212,6 +276,9 @@ def initialize_schema(connection: sqlite3.Connection) -> bool:
             drop_existing_schema(connection)
         for statement in CREATE_SCHEMA_STATEMENTS:
             connection.execute(statement)
+        if vault:
+            connection.execute("INSERT OR IGNORE INTO shardmind_settings VALUES (?)", (vault,))
+        connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         connection.execute("COMMIT")
     except BaseException:

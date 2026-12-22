@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import os
 import platform
@@ -123,6 +124,9 @@ class Settings:
         vault_raw = (os.environ.get("SHARDMIND_VAULT_PATH") or "").strip()
         vault_path = Path(vault_raw).expanduser() if vault_raw else default_vault_path()
         state_dir = default_state_dir()
+        if vault_path.resolve() != default_vault_path().resolve():
+            key = hashlib.sha256(os.fsencode(vault_path.resolve())).hexdigest()[:24]
+            state_dir = state_dir / "vaults" / key
         sqlite_raw = (os.environ.get("SHARDMIND_SQLITE_PATH") or "").strip()
         sqlite_path = (
             Path(sqlite_raw).expanduser() if sqlite_raw else state_dir / "shardmind.sqlite3"

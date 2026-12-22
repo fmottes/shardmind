@@ -30,6 +30,7 @@ def build_runtime() -> Runtime:
     embedding_provider = create_embedding_provider(settings)
     index = IndexService(
         settings.sqlite_path,
+        vault_path=settings.vault_path,
         embedding_provider=embedding_provider,
         min_semantic_score=settings.min_semantic_score,
     )
