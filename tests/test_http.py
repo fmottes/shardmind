@@ -1,6 +1,7 @@
 """Exercise the real HTTP app without needing a network listener."""
 
 import asyncio
+import json
 import os
 import tempfile
 import threading
@@ -9,9 +10,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from mcp.shared.exceptions import McpError
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from shardmind.bootstrap import build_runtime
-from shardmind.mcp.http import serve_http
+from shardmind.mcp.http import bridge_server, serve_http
 from shardmind.mcp.main import create_server, main
 
 
@@ -43,6 +46,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             loop_thread = threading.get_ident()
             closed = []
             synced = asyncio.Event()
+            discovery = threading.Event()
+            startup_blocked = []
             loop = asyncio.get_running_loop()
 
             def build():
@@ -61,6 +66,8 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                 sync = runtime.vault.sync_index
 
                 def track_sync():
+                    if not startup_blocked:
+                        startup_blocked.append(discovery.wait(timeout=3))
                     result = sync()
                     if result["added"]:
                         loop.call_soon_threadsafe(synced.set)
@@ -100,6 +107,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual((await request(Host="example.org")).status_code, 421)
                     tools = (await request()).json()["result"]["tools"]
                     self.assertEqual(tools, schemas)
+                    discovery.set()
 
                     async def call(name, **args):
                         res = await request(
@@ -114,6 +122,7 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
                     (Path(root) / "vault/notes/manual.md").write_text("Plain text")
                     await asyncio.wait_for(synced.wait(), 3)
                     self.assertEqual(len((await call("list_objects"))["objects"]), 4)
+                    await self.check_bridge(app)
 
             rt = build_runtime()
             try:
@@ -131,3 +140,38 @@ class HttpTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(threads, set(closed))
             self.assertEqual(len(closed), 1)
             self.assertNotIn(loop_thread, threads)
+            self.assertEqual(startup_blocked, [True])
+
+    async def check_bridge(self, app):
+        transport = httpx.ASGITransport(app=app)
+        offline = True
+        writes = []
+
+        async def drop_response(request):
+            if offline:
+                raise httpx.ConnectError("service unavailable")
+            response = await transport.handle_async_request(request)
+            body = json.loads(request.content)
+            if body["method"] == "tools/call" and body["params"]["name"] == "shardmind_create_note":
+                writes.append(body)
+                await response.aclose()
+                raise httpx.ReadError("connection lost after write")
+            return response
+
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(drop_response),
+                headers={"Authorization": "Bearer test"},
+            ) as http,
+            create_connected_server_and_client_session(bridge_server(http, 8765)) as session,
+        ):
+            with self.assertRaisesRegex(McpError, "Cannot reach ShardMind"):
+                await session.list_tools()
+            offline = False
+            self.assertEqual(len((await session.list_tools()).tools), 15)
+            result = await session.call_tool("shardmind_create_note", {"content": "Once"})
+            self.assertTrue(result.isError)
+            self.assertIn("before retrying", result.content[0].text)
+            self.assertEqual(len(writes), 1)
+            objects = await session.call_tool("shardmind_list_objects", {})
+            self.assertEqual(len(objects.structuredContent["result"]["objects"]), 5)

@@ -81,7 +81,9 @@ calls to the shared server. It opens no index or embedding worker.
 ```
 
 On Windows use the full path to `.venv/Scripts/shardmind-mcp.exe`.
-Start the HTTP service before opening the client. Restart the bridge if it loses its connection.
+Start the HTTP service before opening the client. If the service restarts, the bridge
+reconnects on the next request. Refresh the tool list if discovery failed. If a connection
+drops during a write, check the object before retrying. The bridge never retries writes.
 
 ## Check the result
 

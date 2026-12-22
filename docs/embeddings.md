@@ -1,7 +1,7 @@
 # Semantic search and environment settings
 
 Out of the box, `SHARDMIND_EMBEDDING_BACKEND` defaults to `none` (lexical FTS5/BM25 only, zero ML
-dependencies, instant startup). Enabling a backend fuses dense vector similarity with BM25 via
+dependencies). Enabling a backend fuses dense vector similarity with BM25 via
 RRF and automatically degrades to lexical search if the backend is offline. Canonical Markdown
 writes never fail if embeddings error.
 
@@ -47,7 +47,7 @@ export SHARDMIND_EMBEDDING_MODEL=qwen3-embedding:0.6b
 | `SHARDMIND_MIN_SEMANTIC_SCORE` | per-model | Override cosine similarity cutoff (`-1.0` to `1.0`) |
 
 On startup, `shardmind-mcp` automatically syncs disk changes and backfills missing or stale
-embeddings for the active model before serving requests. Changing the backend, document prefix,
+embeddings for the active model before executing vault tools. Changing the backend, document prefix,
 endpoint or requested vector dimensions can trigger a new backfill. Vectors for previous
 profiles remain available if you switch back. Startup skips model loading when vectors are current.
 

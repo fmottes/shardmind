@@ -2,9 +2,9 @@
 
 import asyncio
 import hmac
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import asynccontextmanager, suppress
 from functools import partial, wraps
 from typing import Any
 
@@ -83,9 +83,12 @@ async def serve_http(port: int, interval: int, token: str | None) -> None:
         runtime = await loop.run_in_executor(worker, build_runtime)
         try:
             app = http_app(runtime.tools, worker, port, token)
-            await loop.run_in_executor(worker, sync_vault, runtime.tools, "Startup")
+            # Queue sync before any tool can run. Protocol negotiation and discovery
+            # can proceed while the worker loads models or scans a large vault.
+            startup = loop.run_in_executor(worker, sync_vault, runtime.tools, "Startup")
 
             async def sync_periodically() -> None:
+                await startup
                 while True:
                     await asyncio.sleep(interval)
                     await loop.run_in_executor(worker, sync_vault, runtime.tools, "Periodic")
@@ -105,27 +108,51 @@ async def serve_http(port: int, interval: int, token: str | None) -> None:
             await loop.run_in_executor(worker, runtime.close)
 
 
+def bridge_server(client: httpx.AsyncClient, port: int) -> Server:
+    """Isolate connection failures to one request. Never replay a possible write."""
+    server: Server = Server("ShardMind", instructions=SERVER_INSTRUCTIONS)
+    url = f"http://{HOST}:{port}/mcp"
+
+    @asynccontextmanager
+    async def session() -> AsyncIterator[ClientSession]:
+        try:
+            async with (
+                streamable_http_client(url, http_client=client) as (reader, writer, _),
+                ClientSession(reader, writer) as upstream,
+            ):
+                async with asyncio.timeout(10):
+                    await upstream.initialize()
+                yield upstream
+        except* (httpx.HTTPError, TimeoutError) as exc:
+            raise RuntimeError(
+                "Cannot reach ShardMind. Check the HTTP service, port and bearer token. "
+                "Verify the current object before retrying a write."
+            ) from exc
+
+    @server.list_tools()
+    async def list_tools() -> list[types.Tool]:
+        async with session() as upstream:
+            return (await upstream.list_tools()).tools
+
+    @server.call_tool(validate_input=False)
+    async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
+        async with session() as upstream:
+            # Forward the typed result directly. ClientSession.call_tool would
+            # issue another tools/list after a successful write on a fresh session.
+            params = types.CallToolRequestParams(name=name, arguments=arguments)
+            return await upstream.send_request(
+                types.ClientRequest(types.CallToolRequest(params=params)), types.CallToolResult
+            )
+
+    return server
+
+
 async def bridge(port: int, token: str | None) -> None:
     """Forward the tool surface without opening a second vault or embedding provider."""
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    url = f"http://{HOST}:{port}/mcp"
-    async with (
-        httpx.AsyncClient(
-            headers=headers, trust_env=False, timeout=httpx.Timeout(None, connect=10)
-        ) as client,
-        streamable_http_client(url, http_client=client) as (reader, writer, _),
-        ClientSession(reader, writer) as upstream,
-    ):
-        await upstream.initialize()
-        server: Server = Server("ShardMind", instructions=SERVER_INSTRUCTIONS)
-
-        @server.list_tools()
-        async def list_tools() -> list[types.Tool]:
-            return (await upstream.list_tools()).tools
-
-        @server.call_tool(validate_input=False)
-        async def call_tool(name: str, arguments: dict[str, Any]) -> types.CallToolResult:
-            return await upstream.call_tool(name, arguments)
-
+    async with httpx.AsyncClient(
+        headers=headers, trust_env=False, timeout=httpx.Timeout(None, connect=10)
+    ) as client:
+        server = bridge_server(client, port)
         async with stdio_server() as (stdin, stdout):
             await server.run(stdin, stdout, server.create_initialization_options())

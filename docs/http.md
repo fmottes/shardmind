@@ -34,8 +34,8 @@ secret from a private environment or service configuration. Never commit it.
 | `SHARDMIND_HTTP_TOKEN` | Unset | When set, requires a bearer token. Empty values are rejected. |
 
 `uv run shardmind serve-mcp` accepts the same options. Add `--extra semantic` after
-`uv run` when using [FastEmbed](embeddings.md). Startup sync runs once before the
-listener opens. Reconnecting a client does not trigger a sync. For immediate discovery
+`uv run` when using [FastEmbed](embeddings.md). Clients can connect and list tools during
+startup sync. Vault operations wait until the initial sync finishes. Reconnecting a client does not trigger a sync. For immediate discovery
 after manual edits, call `shardmind_sync_index`.
 
 ## Access and troubleshooting
