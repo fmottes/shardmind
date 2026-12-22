@@ -8,7 +8,7 @@ import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from shardmind.embeddings.base import (
     EmbeddingError,
@@ -510,6 +510,13 @@ def _score_blobs_against_query(
         return [dot_product(unpack_vector(blob, dims), query_vector) for blob in blobs]
 
 
+class VectorHit(NamedTuple):
+    score: float
+    id: str
+    rowid: int
+    sections: list[str]
+
+
 def search_vectors(
     connection: sqlite3.Connection,
     query_vector: Sequence[float],
@@ -526,8 +533,42 @@ def search_vectors(
     min_score: float = 0.0,
     profile: str | None = None,
 ) -> list[SearchResult]:
+    if top_k <= 0:
+        return []
+    ranked = rank_vectors(
+        connection,
+        query_vector,
+        model_id,
+        object_types=object_types,
+        path_scope=path_scope,
+        tags=tags,
+        status=status,
+        year=year,
+        year_min=year_min,
+        year_max=year_max,
+        min_score=min_score,
+        profile=profile,
+    )
+    return hydrate_vectors(connection, ranked[:top_k], model_id, len(query_vector), profile)
+
+
+def rank_vectors(
+    connection: sqlite3.Connection,
+    query_vector: Sequence[float],
+    model_id: str,
+    *,
+    object_types: list[str] | None = None,
+    path_scope: str | None = None,
+    tags: list[str] | None = None,
+    status: str | None = None,
+    year: int | None = None,
+    year_min: int | None = None,
+    year_max: int | None = None,
+    min_score: float = 0.0,
+    profile: str | None = None,
+) -> list[VectorHit]:
     """Run SQL-prefiltered exact cosine (normalized dot-product) search over embeddings."""
-    if not query_vector or top_k <= 0:
+    if not query_vector:
         return []
     dims = len(query_vector)
     filters, filter_params = build_document_filter_clauses(
@@ -577,13 +618,13 @@ def search_vectors(
     if not per_doc_hits:
         return []
 
-    ranked_docs: list[tuple[float, str, str, int, list[str]]] = []
+    ranked_docs: list[VectorHit] = []
     for doc_id, sections in per_doc_hits.items():
         hits = sorted(
             ((score, section, rowid) for section, (score, _, rowid) in sections.items()),
             key=lambda item: (-item[0], item[1]),
         )
-        best_score, best_section, best_rowid = hits[0]
+        best_score, _, best_rowid = hits[0]
         section_cutoff = max(min_score, best_score - _SECONDARY_SECTION_MARGIN)
         matched_sections: list[str] = []
         for score, sec, _ in hits:
@@ -591,14 +632,23 @@ def search_vectors(
                 break
             if sec not in matched_sections:
                 matched_sections.append(sec)
-        ranked_docs.append((best_score, doc_id, best_section, best_rowid, matched_sections))
+        ranked_docs.append(VectorHit(best_score, doc_id, best_rowid, matched_sections))
     ranked_docs.sort(key=lambda item: (-item[0], item[1]))
-    top_docs = ranked_docs[:top_k]
+    return ranked_docs
+
+
+def hydrate_vectors(
+    connection: sqlite3.Connection,
+    top_docs: Sequence[VectorHit],
+    model_id: str,
+    dims: int,
+    profile: str | None,
+) -> list[SearchResult]:
 
     # Fetch only the winning window, not every chunk in each matching paper.
     metadata: dict[tuple[str, int], sqlite3.Row] = {}
     for start in range(0, len(top_docs), _SQL_IN_BATCH_SIZE):
-        rowids = [item[3] for item in top_docs[start : start + _SQL_IN_BATCH_SIZE]]
+        rowids = [item.rowid for item in top_docs[start : start + _SQL_IN_BATCH_SIZE]]
         placeholders = ", ".join("?" for _ in rowids)
         for row in connection.execute(
             f"""
@@ -612,7 +662,7 @@ def search_vectors(
             metadata[(str(row[0]), int(row[1]))] = row
 
     results: list[SearchResult] = []
-    for best_score, doc_id, _, best_rowid, matched_sections in top_docs:
+    for best_score, doc_id, best_rowid, matched_sections in top_docs:
         meta = metadata.get((doc_id, best_rowid))
         if meta is None:
             continue

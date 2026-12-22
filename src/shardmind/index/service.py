@@ -6,6 +6,7 @@ import logging
 import sqlite3
 from collections import OrderedDict
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -38,9 +39,11 @@ from shardmind.index.graph import (
 from shardmind.index.schema import SCHEMA_VERSION, initialize_schema
 from shardmind.index.search import (
     build_document_filter_clauses,
+    collapse_search_results,
     encode_tags,
     fuse_hybrid_results,
-    search_documents,
+    lexical_rows,
+    rank_hybrid,
 )
 from shardmind.index.vectors import (
     EmbeddingChunkSpec,
@@ -49,8 +52,9 @@ from shardmind.index.vectors import (
     chunk_version,
     embedding_profile,
     has_embeddings_for_model,
+    hydrate_vectors,
     prune_stale_embeddings,
-    search_vectors,
+    rank_vectors,
     sync_document_embeddings,
 )
 from shardmind.index.vectors import (
@@ -564,89 +568,101 @@ class IndexService:
         connection = self._require_connection()
         requested: SearchMode = search_mode or "hybrid"
 
-        def run_lexical(*, limit: int, start_offset: int) -> list[SearchResult]:
-            return search_documents(
+        def lexical(
+            *, ids_only: bool = False, restrict_ids: list[str] | None = None
+        ) -> list[sqlite3.Row]:
+            return lexical_rows(
                 connection,
                 query,
                 object_types=object_types,
                 path_scope=path_scope,
-                top_k=limit,
+                top_k=-1 if ids_only else top_k,
                 tags=tags,
                 status=status,
                 year=year,
                 year_min=year_min,
                 year_max=year_max,
-                offset=start_offset,
+                offset=0 if ids_only or restrict_ids is not None else offset,
+                ids_only=ids_only,
+                restrict_ids=restrict_ids,
             )
 
-        def run_semantic(*, limit: int) -> list[SearchResult]:
-            assert self.embedding_provider is not None
-            query_vector = self._embed_query_cached(query)
-            return search_vectors(
+        def lexical_page() -> list[SearchResult]:
+            return collapse_search_results(lexical(), top_k)
+
+        if requested == "lexical":
+            return lexical_page(), "lexical"
+        provider = self.embedding_provider
+        if provider is None:
+            if requested == "semantic":
+                raise EmbeddingsUnavailableError(
+                    "Semantic search requires an active embedding backend "
+                    "(set SHARDMIND_EMBEDDING_BACKEND)."
+                )
+            return lexical_page(), "lexical"
+        if not query.strip():
+            return [], requested
+
+        profile = embedding_profile(provider)
+        if requested == "hybrid" and not has_embeddings_for_model(
+            connection,
+            provider.model_id,
+            dims=provider.dimensions,
+            profile=profile,
+        ):
+            return lexical_page(), "lexical"
+        try:
+            vector = self._embed_query_cached(query)
+        except EmbeddingError as exc:
+            if requested == "semantic":
+                raise EmbeddingsUnavailableError(f"Semantic search unavailable: {exc}") from exc
+            LOGGER.warning("Semantic search unavailable; falling back to lexical: %s", exc)
+            return lexical_page(), "lexical"
+
+        # Pin a single SQLite snapshot across ranking and page hydration. No
+        # transaction is held while the provider computes the query vector.
+        with nullcontext() if connection.in_transaction else connection:
+            if not connection.in_transaction:
+                connection.execute("BEGIN")
+            sem = rank_vectors(
                 connection,
-                query_vector,
-                self.embedding_provider.model_id,
+                vector,
+                provider.model_id,
                 object_types=object_types,
                 path_scope=path_scope,
-                top_k=limit,
                 tags=tags,
                 status=status,
                 year=year,
                 year_min=year_min,
                 year_max=year_max,
                 min_score=self.effective_min_semantic_score(),
-                profile=embedding_profile(self.embedding_provider),
+                profile=profile,
             )
+            if requested == "hybrid" and not sem:
+                return lexical_page(), requested
+            lex_ids = (
+                [str(row[0]) for row in lexical(ids_only=True)] if requested == "hybrid" else []
+            )
+            if not lex_ids:
+                return hydrate_vectors(
+                    connection,
+                    sem[offset : offset + top_k],
+                    provider.model_id,
+                    len(vector),
+                    profile,
+                ), requested
 
-        if requested == "lexical":
-            return run_lexical(limit=top_k, start_offset=offset), "lexical"
-
-        if requested == "semantic":
-            if self.embedding_provider is None:
-                raise EmbeddingsUnavailableError(
-                    "Semantic search requires an active embedding backend "
-                    "(set SHARDMIND_EMBEDDING_BACKEND)."
-                )
-            if not query.strip():
-                return [], "semantic"
-            try:
-                sem_hits = run_semantic(limit=top_k + offset)
-            except EmbeddingError as exc:
-                raise EmbeddingsUnavailableError(f"Semantic search unavailable: {exc}") from exc
-            return sem_hits[offset : offset + top_k], "semantic"
-
-        if self.embedding_provider is None:
-            return run_lexical(limit=top_k, start_offset=offset), "lexical"
-
-        if not query.strip():
-            return [], "hybrid"
-
-        if not has_embeddings_for_model(
-            connection,
-            self.embedding_provider.model_id,
-            dims=self.embedding_provider.dimensions,
-            profile=embedding_profile(self.embedding_provider),
-        ):
-            return run_lexical(limit=top_k, start_offset=offset), "lexical"
-
-        # RRF depends on both ranks, even for hits deep in the other list.
-        # Keep the candidate pool independent of page size and offset.
-        candidate_k = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
-        lexical_hits = run_lexical(limit=candidate_k, start_offset=0)
-        try:
-            semantic_hits = run_semantic(limit=candidate_k)
-        except EmbeddingError as exc:
-            LOGGER.warning("Semantic search unavailable; falling back to lexical: %s", exc)
-            return lexical_hits[offset : offset + top_k], "lexical"
-
-        if lexical_hits and semantic_hits:
-            fused = fuse_hybrid_results(lexical_hits, semantic_hits)
-            return fused[offset : offset + top_k], "hybrid"
-        if lexical_hits:
-            return lexical_hits[offset : offset + top_k], "hybrid"
-        if semantic_hits:
-            return semantic_hits[offset : offset + top_k], "hybrid"
-        return [], "hybrid"
+            ranking = rank_hybrid(lex_ids, [item.id for item in sem], limit=offset + top_k)[offset:]
+            page_ids = {doc_id for doc_id, _ in ranking}
+            lex_hits = collapse_search_results(lexical(restrict_ids=list(page_ids)), top_k)
+            sem_hits = hydrate_vectors(
+                connection,
+                [item for item in sem if item.id in page_ids],
+                provider.model_id,
+                len(vector),
+                profile,
+            )
+            return fuse_hybrid_results(lex_hits, sem_hits, ranking=ranking), "hybrid"
 
     def search(
         self,

@@ -900,6 +900,10 @@ class VaultService:
                 results.append(parsed)
         return results
 
+    def refresh_paper_claims(self) -> None:
+        """Reconcile conflicting paper identities without running embedding backfill."""
+        self._sync_documents(papers_only=True)
+
     def _papers_changed(self) -> bool:
         """Cheap drift check before using the indexed paper uniqueness constraints.
 
@@ -941,7 +945,7 @@ class VaultService:
         normalized_title = title_key(title)
         if self.index is not None:
             if self._papers_changed():
-                self._sync_documents(papers_only=True)
+                self.refresh_paper_claims()
             return self.index.find_duplicate_paper_card(
                 normalized_title=normalized_title, url=url, citekey=citekey, exclude_id=exclude_id
             )

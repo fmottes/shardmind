@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import heapq
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -22,7 +23,11 @@ def path_scope_clause(
     if not normalized:
         return None
     prefix = normalized + "/"
-    return (f"({column} = ? OR substr({column},1,?) = ?)", [normalized, len(prefix), prefix])
+    # Under BINARY collation "0" immediately follows "/" in UTF-8.
+    return (
+        f"({column} = ? OR ({column} >= ? AND {column} < ?))",
+        [normalized, prefix, normalized + "0"],
+    )
 
 
 def parse_fts_terms(raw_query: str) -> list[str]:
@@ -184,6 +189,39 @@ def search_documents(
     year_max: int | None = None,
     offset: int = 0,
 ) -> list[SearchResult]:
+    """Return a page of section-weighted lexical matches."""
+    rows = lexical_rows(
+        connection,
+        query,
+        object_types=object_types,
+        path_scope=path_scope,
+        top_k=top_k,
+        tags=tags,
+        status=status,
+        year=year,
+        year_min=year_min,
+        year_max=year_max,
+        offset=offset,
+    )
+    return collapse_search_results(rows, top_k)
+
+
+def lexical_rows(
+    connection: sqlite3.Connection,
+    query: str,
+    *,
+    object_types: list[str] | None = None,
+    path_scope: str | None = None,
+    top_k: int = 10,
+    tags: list[str] | None = None,
+    status: str | None = None,
+    year: int | None = None,
+    year_min: int | None = None,
+    year_max: int | None = None,
+    offset: int = 0,
+    ids_only: bool = False,
+    restrict_ids: Sequence[str] | None = None,
+) -> list[sqlite3.Row]:
     """Run section-weighted document-level FTS5 BM25 search with optional metadata filters."""
     terms = parse_fts_terms(query)
     if not terms:
@@ -197,6 +235,11 @@ def search_documents(
         year_min=year_min,
         year_max=year_max,
     )
+    if restrict_ids is not None:
+        if not restrict_ids:
+            return []
+        filters.append("d.id IN (" + ",".join("?" for _ in restrict_ids) + ")")
+        filter_params.extend(restrict_ids)
     where_clause = f"AND {' AND '.join(filters)}" if filters else ""
     quoted_terms = [_quote_fts_term(term) for term in terms]
     if len(quoted_terms) == 1:
@@ -212,17 +255,20 @@ def search_documents(
         params = [*quoted_terms, or_match_expr, *filter_params, top_k, offset]
         cte_prefix = f"WITH candidate_docs AS MATERIALIZED ({intersect_sql}),\n        "
         candidate_join = "JOIN candidate_docs cd ON cd.id = chunks_fts.document_id\n            "
+    details = (
+        ""
+        if ids_only
+        else """
+        d.type, d.title, d.path, d.tags, chunks_fts.section_name AS section_name,
+        substr(chunks_fts.content,1,200) AS content,
+        snippet(chunks_fts, 2, '', '', '...', 24) AS snippet,
+    """
+    )
     sql = f"""
         {cte_prefix}matched AS MATERIALIZED (
             SELECT
                 d.id,
-                d.type,
-                d.title,
-                d.path,
-                d.tags,
-                chunks_fts.section_name AS section_name,
-                substr(chunks_fts.content,1,200) AS content,
-                snippet(chunks_fts, 2, '', '', '...', 24) AS snippet,
+                {details}
                 bm25(chunks_fts) * CASE chunks_fts.section_name
                     WHEN 'Title' THEN 2.0
                     WHEN 'Citekey' THEN 2.0
@@ -244,11 +290,17 @@ def search_documents(
             ORDER BY doc_rank ASC, id ASC
             LIMIT ? OFFSET ?
         )
+    """
+    sql += (
+        "SELECT id FROM top_docs ORDER BY doc_rank,id"
+        if ids_only
+        else """
         SELECT m.*, td.doc_rank
         FROM matched m
         JOIN top_docs td ON td.id = m.id
         ORDER BY td.doc_rank ASC, m.id ASC, m.rank ASC
     """
+    )
     try:
         rows = connection.execute(sql, params).fetchall()
     except sqlite3.OperationalError as exc:
@@ -260,7 +312,32 @@ def search_documents(
         ):
             return []
         raise
-    return collapse_search_results(rows, top_k)
+    return rows
+
+
+def rank_hybrid(
+    lexical: Sequence[str],
+    semantic: Sequence[str],
+    *,
+    limit: int,
+    k: int = RRF_K,
+    lexical_weight: float = RRF_LEXICAL_WEIGHT,
+    semantic_weight: float = RRF_SEMANTIC_WEIGHT,
+) -> list[tuple[str, float]]:
+    """Compute exact RRF over IDs and keep only the requested prefix."""
+    lex = {doc_id: i for i, doc_id in enumerate(lexical, 1)}
+    sem = {doc_id: i for i, doc_id in enumerate(semantic, 1)}
+    max_raw = (lexical_weight + semantic_weight) / (k + 1)
+
+    def rank(doc_id: str) -> tuple[float, int, int, str]:
+        left, right = lex.get(doc_id, 0), sem.get(doc_id, 0)
+        raw = (lexical_weight / (k + left) if left else 0.0) + (
+            semantic_weight / (k + right) if right else 0.0
+        )
+        return (-raw / max_raw if max_raw > 0 else 0.0, left or 10**9, right or 10**9, doc_id)
+
+    winners = heapq.nsmallest(limit, (rank(doc_id) for doc_id in lex.keys() | sem.keys()))
+    return [(doc_id, -score) for score, _, _, doc_id in winners]
 
 
 def fuse_hybrid_results(
@@ -270,51 +347,40 @@ def fuse_hybrid_results(
     k: int = RRF_K,
     lexical_weight: float = RRF_LEXICAL_WEIGHT,
     semantic_weight: float = RRF_SEMANTIC_WEIGHT,
+    ranking: Sequence[tuple[str, float]] | None = None,
 ) -> list[SearchResult]:
-    """Fuse ranked lexical and semantic lists using normalized Reciprocal Rank Fusion."""
-    lex_ranks: dict[str, tuple[int, SearchResult]] = {
-        result.id: (rank, result) for rank, result in enumerate(lexical_results, start=1)
-    }
-    sem_ranks: dict[str, tuple[int, SearchResult]] = {
-        result.id: (rank, result) for rank, result in enumerate(semantic_results, start=1)
-    }
-    all_ids = set(lex_ranks) | set(sem_ranks)
-    if not all_ids:
-        return []
-
-    max_raw = (lexical_weight + semantic_weight) / (k + 1)
-    fused: list[tuple[float, int, int, str, SearchResult]] = []
-    for doc_id in all_ids:
-        lex_entry = lex_ranks.get(doc_id)
-        sem_entry = sem_ranks.get(doc_id)
-        r_lex = lex_entry[0] if lex_entry is not None else 0
-        r_sem = sem_entry[0] if sem_entry is not None else 0
-        raw = (lexical_weight / (k + r_lex) if r_lex else 0.0) + (
-            semantic_weight / (k + r_sem) if r_sem else 0.0
+    """Preserve lexical snippets and merge matching sections for the selected page."""
+    lex = {hit.id: hit for hit in lexical_results}
+    sem = {hit.id: hit for hit in semantic_results}
+    if ranking is None:
+        ranking = rank_hybrid(
+            list(lex),
+            list(sem),
+            limit=len(lex) + len(sem),
+            k=k,
+            lexical_weight=lexical_weight,
+            semantic_weight=semantic_weight,
         )
-        score = raw / max_raw if max_raw > 0.0 else 0.0
-        if lex_entry is not None:
-            primary = lex_entry[1]
-            merged_sections = list(primary.matched_sections)
-            if sem_entry is not None:
-                for section in sem_entry[1].matched_sections:
-                    if section not in merged_sections:
-                        merged_sections.append(section)
-        else:
-            assert sem_entry is not None
-            primary = sem_entry[1]
-            merged_sections = list(primary.matched_sections)
-        chosen = SearchResult(
-            id=primary.id,
-            type=primary.type,
-            title=primary.title,
-            path=primary.path,
-            score=score,
-            matched_sections=merged_sections,
-            snippet=primary.snippet,
-            tags=list(primary.tags),
+    results = []
+    for doc_id, score in ranking:
+        primary = lex.get(doc_id) or sem.get(doc_id)
+        if primary is None:
+            continue
+        sections = list(primary.matched_sections)
+        if doc_id in lex and doc_id in sem:
+            sections.extend(
+                section for section in sem[doc_id].matched_sections if section not in sections
+            )
+        results.append(
+            SearchResult(
+                id=primary.id,
+                type=primary.type,
+                title=primary.title,
+                path=primary.path,
+                score=score,
+                matched_sections=sections,
+                snippet=primary.snippet,
+                tags=list(primary.tags),
+            )
         )
-        fused.append((score, r_lex or 10**9, r_sem or 10**9, doc_id, chosen))
-
-    fused.sort(key=lambda item: (-item[0], item[1], item[2], item[3]))
-    return [item[4] for item in fused]
+    return results

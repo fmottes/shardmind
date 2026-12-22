@@ -209,6 +209,8 @@ class LiveReconciler:
     ) -> tuple[list[SearchResult], SearchMode]:
         effective_mode: SearchMode = search_mode or "hybrid"
 
+        page_offset = offset
+
         def fetch() -> list[dict[str, object]]:
             nonlocal effective_mode
             hits, effective_mode = self.index.search_with_mode(
@@ -221,7 +223,7 @@ class LiveReconciler:
                 year=year,
                 year_min=year_min,
                 year_max=year_max,
-                offset=offset,
+                offset=page_offset,
                 search_mode=search_mode,
             )
             stats = self.index.get_document_stats_by_ids([hit.id for hit in hits])
@@ -239,13 +241,38 @@ class LiveReconciler:
                 )
             return rows
 
-        # A metadata refresh cannot validate a stale text snippet or similarity score.
-        results = []
-        for row, conflict in self._live_page(fetch, [None]):
-            hit = row["hit"]
-            assert isinstance(hit, SearchResult)
-            if not conflict and self.matches_path_scope(hit.path, path_scope):
-                results.append(hit)
+        # Retry once if a competing edit prevented verification. Persistent
+        # conflicts cannot supply a trustworthy snippet. Fill from later hits.
+        cache: ScanCacheHolder = [None]
+        results: list[SearchResult] = []
+        seen: set[str] = set()
+        refreshed_papers = False
+        while len(results) < top_k:
+            page = self._live_page(fetch, cache)
+            if any(conflict for _, conflict in page):
+                if not refreshed_papers and any(
+                    conflict and isinstance(conflict[0], PaperCard) for _, conflict in page
+                ):
+                    # Resolve swapped and duplicate citekeys before applying the offset.
+                    self.vault.refresh_paper_claims()
+                    refreshed_papers = True
+                cache = [None]
+                page = self._live_page(fetch, cache)
+            for row, conflict in page:
+                hit = row["hit"]
+                assert isinstance(hit, SearchResult)
+                if (
+                    not conflict
+                    and hit.id not in seen
+                    and self.matches_path_scope(hit.path, path_scope)
+                ):
+                    results.append(hit)
+                    seen.add(hit.id)
+                    if len(results) == top_k:
+                        break
+            if len(page) < top_k:
+                break
+            page_offset += len(page)
         return results, effective_mode
 
     def search_live_results(

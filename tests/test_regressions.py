@@ -15,6 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
+from shardmind.index import vectors
+from shardmind.index.search import path_scope_clause
 from shardmind.index.service import IndexService
 from shardmind.vault.markdown import render_paper_card
 from shardmind.vault.service import VaultService
@@ -183,6 +185,48 @@ class ReviewTests(unittest.TestCase):
             result = self.t.create_note(content="mine", relative_path="notes/exists.md")
         self.assertEqual(result["error"]["code"], "DUPLICATE_OBJECT")
         self.assertEqual((self.v / "notes/exists.md").read_text(), "theirs")
+
+    def test_hybrid_only_materializes_requested_page(self):
+        r = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        for i in range(30):
+            (self.v / f"notes/entry{i}.md").write_text("shared document")
+        r.vault.sync_index()
+        with patch.object(vectors, "_make_snippet", wraps=vectors._make_snippet) as snippet:
+            hits = r.index.search("shared document", top_k=3, offset=7)
+            self.assertEqual(len(hits), 3)
+            self.assertEqual(snippet.call_count, 3)
+        self.assertEqual(hits, r.index.search("shared document", top_k=10)[7:])
+
+    def test_path_scope_uses_index_and_exact_boundaries(self):
+        clause, params = path_scope_clause("notes/A_%", "d.path")
+        conn = self.r.index.connection
+        sql = f"SELECT id FROM documents d WHERE {clause}"
+        plan = list(conn.execute("EXPLAIN QUERY PLAN " + sql, params))
+        self.assertIn("documents_path_idx", str([tuple(row) for row in plan]))
+        for i, folder in enumerate(("A_%", "a_%", "A_%more", "A_x")):
+            self.r.vault.create_note("x", relative_path=f"notes/{folder}/{i}.md")
+        self.assertEqual(len(list(conn.execute(sql, params))), 1)
+
+    def test_live_search_retries_a_transient_conflict(self):
+        note, path = self.r.vault.create_note("retrypage")
+        with patch.object(
+            self.t.live, "_reconcile_row", side_effect=[("conflict", (note, path)), ("fresh", None)]
+        ):
+            self.assertEqual(
+                self.t.search("retrypage", top_k=1)["result"]["results"][0]["id"], note.id
+            )
+
+    def test_live_search_fills_past_conflicting_citekey(self):
+        first, _ = self.r.vault.create_paper_card(title="other", citekey="one2026a")
+        bad, path = self.r.vault.create_paper_card(title="seekword", citekey="two2026b")
+        good, _ = self.r.vault.create_note("seekword extra terms", title="more")
+        self.assertEqual(self.r.index.search("seekword", top_k=1)[0].id, bad.id)
+        bad.citekey = first.citekey
+        bad.title = "changed"
+        (self.v / path).write_text(render_paper_card(bad))
+        result = self.t.search("seekword", top_k=1)
+        self.assertEqual([hit["id"] for hit in result["result"]["results"]], [good.id])
+        self.assertFalse(self.t.search("seekword", top_k=1, offset=1)["result"]["results"])
 
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
