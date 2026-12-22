@@ -10,14 +10,19 @@ import yaml
 from shardmind.errors import InvalidInputError
 from shardmind.models import Note, ObjectRecord, PaperCard
 from shardmind.paper_cards import PAPER_CARD_SECTION_TITLES
-from shardmind.vault.markdown import heading_spans, parse_paper_card, split_document
+from shardmind.vault.markdown import (
+    compose_frontmatter,
+    heading_spans,
+    parse_paper_card,
+    split_document,
+)
 
 
-def _patch_header(raw: str, changes: dict[str, object], newline: str) -> str:
+def _patch_header(raw: str, changes: dict[str, object], newline: str, *, managed: bool) -> str:
     if not changes:
         return raw
     try:
-        root = yaml.compose(raw, Loader=yaml.BaseLoader)
+        root = compose_frontmatter(raw, tolerate_legacy_quotes=managed)
     except (yaml.YAMLError, RecursionError) as exc:
         raise InvalidInputError("Cannot safely patch malformed frontmatter.") from exc
     if root is not None and (not isinstance(root, yaml.MappingNode) or root.flow_style):
@@ -94,7 +99,7 @@ def patch_document(
             raise InvalidInputError("Restore the managed note's # Content heading before editing.")
         changes["updated_at"] = record.updated_at
     if changes:
-        header = _patch_header(raw or "", changes, newline)
+        header = _patch_header(raw or "", changes, newline, managed=not external)
         if raw is None:
             if body.startswith("---" + newline):
                 raise InvalidInputError("Cannot safely patch unterminated frontmatter.")

@@ -233,6 +233,42 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual([hit["id"] for hit in result["result"]["results"]], [good.id])
         self.assertFalse(self.t.search("seekword", top_k=1, offset=1)["result"]["results"])
 
+    def test_legacy_quotes_survive_sync_rebuild_and_unrelated_edits(self):
+        for record, path in (
+            self.r.vault.create_note("body", title="Original"),
+            self.r.vault.create_paper_card(title="Original"),
+        ):
+            with self.subTest(path=path):
+                file = self.v / path
+                legacy = 'title: "A "quoted" title"'
+                original = (
+                    file.read_text().replace('title: "Original"', legacy).replace("\n", "\r\n")
+                )
+                file.write_bytes(original.encode())
+                for scan in (self.t.sync_index, self.t.reindex_all):
+                    self.assertNotIn(path, scan()["result"]["skipped_paths"])
+                    obj = self.t.get_object(record.id)["result"]
+                    self.assertEqual(obj["ownership"], "managed")
+                    self.assertIn('A "quoted" title', obj["frontmatter"]["title"])
+                    self.assertEqual(file.read_bytes(), original.encode())
+                edit = self.t.edit_note if record.type == "note" else self.t.edit_paper_card
+                result = edit(record.id, add_tags=["topic"])
+                self.assertTrue(result["ok"], result)
+                self.assertIn((legacy + "\r\n").encode(), file.read_bytes())
+                self.assertEqual(
+                    self.t.get_object(record.id)["result"]["frontmatter"]["tags"], ["topic"]
+                )
+                self.assertTrue(edit(record.id, metadata={"title": "Fixed"}, mode="refresh")["ok"])
+                self.assertIn(b'title: "Fixed"\r\n', file.read_bytes())
+
+    def test_legacy_quote_recovery_rejects_other_yaml_errors(self):
+        _, path = self.r.vault.create_note("body", title="original")
+        file = self.v / path
+        original = file.read_text()
+        for title in (r'"unrecognized\q"', '"unclosed', '"A "quoted" title"\ntorn: ['):
+            file.write_text(original.replace('"original"', title))
+            self.assertIn(path, self.t.sync_index()["result"]["skipped_paths"])
+
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
         with closing(sqlite3.connect(db)) as con:

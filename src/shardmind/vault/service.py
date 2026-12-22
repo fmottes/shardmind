@@ -1179,7 +1179,9 @@ class VaultService:
             r"""(?m)^[ \t]*["']?id["']?[ \t]*:[ \t]*["']?(?:note|paper)-[\w.-]+""", header
         )
         try:
-            values = parse_frontmatter(raw, tolerate_legacy_quotes=False) if raw else {}
+            values = (
+                parse_frontmatter(raw, tolerate_legacy_quotes=bool(identity_marker)) if raw else {}
+            )
         except ValueError:
             if identity_marker or ("provenance:" in header and "created_at:" in header):
                 raise

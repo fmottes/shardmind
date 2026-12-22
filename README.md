@@ -193,8 +193,10 @@ including external notes, to that endpoint for embedding during sync. Keep the d
 ShardMind recognizes managed files by their frontmatter type and ID (`note-` or `paper-`
 followed by 32 lowercase hexadecimal characters). Older prefixed IDs remain discoverable for
 paper cards in the protected folder and notes with creation and update timestamps and
-provenance. Content and metadata edits still require a schema-valid managed ID. Sync skips
-recognizably damaged managed headers. Restore the YAML and sync again to recover the original ID.
+provenance. Content and metadata edits still require a schema-valid managed ID. ShardMind can read a
+legacy managed header with one line of unescaped inner double quotes. Unrelated edits preserve
+that line. Editing the affected field writes valid YAML. Sync skips other recognizable damage
+to managed headers. Restore the YAML and sync again to recover the original ID.
 
 A managed note with a missing `# Content` heading still accepts metadata changes. Restore the
 heading before appending or replacing the body. Ambiguous section or YAML edits can return

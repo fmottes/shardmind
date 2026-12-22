@@ -32,22 +32,49 @@ def split_document(text: str) -> tuple[str | None, str]:
     return match[1], text[match.end() :]
 
 
+def compose_frontmatter(raw: str, *, tolerate_legacy_quotes: bool) -> yaml.Node | None:
+    """Compose YAML while keeping every node's offsets in the original text."""
+    try:
+        return yaml.compose(raw, Loader=yaml.BaseLoader)
+    except yaml.MarkedYAMLError as exc:
+        if not tolerate_legacy_quotes or exc.problem_mark is None:
+            raise
+        lines = raw.splitlines(keepends=True)
+        i = exc.problem_mark.line
+        if i >= len(lines):
+            raise
+        # One malformed, single-line quoted scalar in an older header. Mask
+        # only the inner quotes so later metadata patches keep exact offsets.
+        match = re.fullmatch(r'([\w-]+):[ \t]*(".*")[ \t]*', lines[i].rstrip("\r\n"))
+        if not match or match[1] in {"id", "type"}:
+            raise
+        literal = match[2]
+        if literal.count('"') < 4 or literal.count('"') % 2 or "\\" in literal:
+            raise
+        start, end = match.span(2)
+        lines[i] = lines[i][: start + 1] + literal[1:-1].replace('"', " ") + lines[i][end - 1 :]
+        root = yaml.compose("".join(lines), Loader=yaml.BaseLoader)
+        if isinstance(root, yaml.MappingNode):
+            for _, value in root.value:
+                if (
+                    isinstance(value, yaml.ScalarNode)
+                    and value.start_mark.line == i
+                    and value.start_mark.column == start
+                    and value.end_mark.line == i
+                    and value.end_mark.column == end
+                ):
+                    # Keep the literal spelling used by the older parser.
+                    value.value = literal
+                    return root
+        raise
+
+
 def parse_frontmatter(raw: str, *, tolerate_legacy_quotes: bool = True) -> dict[str, object]:
     # Read scalars as strings, including ISO timestamps and tags like 'yes'.
     # Only the publication year has integer semantics.
     try:
-        node = yaml.compose(raw, Loader=yaml.BaseLoader)
+        node = compose_frontmatter(raw, tolerate_legacy_quotes=tolerate_legacy_quotes)
     except (yaml.YAMLError, RecursionError) as exc:
-        # Tolerate a malformed quoted scalar on a single line in older files.
-        # Metadata patches still require a valid mapping in the original text.
-        if tolerate_legacy_quotes and isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark:
-            lines = raw.splitlines(keepends=True)
-            i = exc.problem_mark.line
-            if i < len(lines):
-                match = re.fullmatch(r'([\w-]+:\s*)(".*")', lines[i].rstrip())
-                if match:
-                    lines[i] = match[1] + json.dumps(match[2]) + "\n"
-                    return parse_frontmatter("".join(lines), tolerate_legacy_quotes=False)
         raise ValueError("Invalid YAML frontmatter.") from exc
     if node is None:
         return {}
