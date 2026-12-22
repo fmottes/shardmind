@@ -1,5 +1,6 @@
 """Regression scenarios using disposable vaults and SQLite indexes."""
 
+import errno
 import http.client
 import os
 import random
@@ -152,6 +153,36 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(migrated.vault.sync_index()["embedded_documents"], 0)
         fields = {row[1] for row in conn.execute("pragma table_info(embeddings)") if row[5]}
         self.assertIn("profile", fields)
+
+    def test_creates_and_moves_on_volumes_without_hardlinks(self):
+        with patch("os.link", side_effect=OSError(errno.EOPNOTSUPP, "unsupported")):
+            note, path = self.r.vault.create_note("body")
+            before = (self.v / path).read_bytes()
+            self.r.vault.move_object(note.id, "archive/moved.md")
+            self.assertFalse((self.v / path).exists())
+            self.assertEqual((self.v / "archive/moved.md").read_bytes(), before)
+            self.r.vault.create_paper_card(title="paper")
+
+    def test_failed_cross_volume_copy_keeps_source(self):
+        note, path = self.r.vault.create_note("body")
+        with (
+            patch("os.link", side_effect=OSError(errno.EXDEV, "different volume")),
+            patch("shutil.copyfileobj", side_effect=OSError("full")),
+        ):
+            result = self.t.move_object(note.id, "archive/moved.md")
+        self.assertEqual(result["error"]["code"], "WRITE_FAILED")
+        self.assertTrue((self.v / path).exists())
+        self.assertFalse((self.v / "archive/moved.md").exists())
+
+    def test_no_link_fallback_does_not_overwrite_concurrent_create(self):
+        def collide(source, target):
+            target.write_text("theirs")
+            raise OSError(errno.EPERM, "unsupported")
+
+        with patch("os.link", side_effect=collide):
+            result = self.t.create_note(content="mine", relative_path="notes/exists.md")
+        self.assertEqual(result["error"]["code"], "DUPLICATE_OBJECT")
+        self.assertEqual((self.v / "notes/exists.md").read_text(), "theirs")
 
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"

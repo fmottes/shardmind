@@ -10,10 +10,10 @@ authors = [{ name = "Francesco" }]
 # FastMCP strict input schemas currently rely on private registration internals;
 # upgrade the tested MCP minor line intentionally.
 dependencies = [
-    "filelock>=4.7.0",
+    "filelock>=3.13",
     "jsonschema",
     "mcp>=1.26,<1.27",
-    "pyyaml>=6.0.5",
+    "pyyaml>=6.0",
 ]
 
 [project.optional-dependencies]

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
+import os
+import shutil
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import wraps
+from pathlib import Path
 from typing import TYPE_CHECKING, Concatenate, ParamSpec, TypeVar
 
 from filelock import Timeout
@@ -20,6 +24,57 @@ if TYPE_CHECKING:
 _P = ParamSpec("_P")
 _T = TypeVar("_T")
 _warnings: ContextVar[list[str] | None] = ContextVar("write_warnings", default=None)
+
+
+_NO_LINK = {
+    errno.EPERM,
+    errno.EACCES,
+    errno.EXDEV,
+    errno.ENOTSUP,
+    errno.EOPNOTSUPP,
+    errno.ENOSYS,
+    errno.EMLINK,
+}
+
+
+@contextmanager
+def publish_new(source: Path, target: Path) -> Iterator[None]:
+    """Create without overwriting, rolling back only the file we created."""
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        if exc.errno not in _NO_LINK:
+            raise
+    else:
+        try:
+            yield
+        except BaseException:
+            if target.exists() and source.samefile(target):
+                target.unlink()
+            raise
+        return
+
+    # Some removable and network volumes lack hard links. Exclusive open
+    # retains the no-clobber guarantee, but readers may see a partial copy.
+    with source.open("rb") as reader:
+        mode = os.fstat(reader.fileno()).st_mode & 0o777
+        fd = os.open(
+            target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), mode
+        )
+        created = os.fstat(fd)
+        try:
+            with os.fdopen(fd, "wb") as writer:
+                shutil.copyfileobj(reader, writer)
+        except BaseException:
+            if target.exists() and os.path.samestat(created, target.lstat()):
+                target.unlink()
+            raise
+    try:
+        yield
+    except BaseException:
+        if target.exists() and os.path.samestat(created, target.lstat()):
+            target.unlink()
+        raise
 
 
 def revision(text: str) -> str:

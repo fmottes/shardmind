@@ -47,7 +47,7 @@ from shardmind.vault.markdown import (
     split_document,
 )
 from shardmind.vault.patches import patch_document, validate_paper_text
-from shardmind.vault.writes import after_commit, revision, serialized, warn
+from shardmind.vault.writes import after_commit, publish_new, revision, serialized, warn
 
 DESTINATIONS = {"inbox", "scratch", "daily"}
 NOTE_OBJECT_ROOTS = {"archive", "library", "notes"}
@@ -563,12 +563,10 @@ class VaultService:
                         raise DuplicateObjectError("Destination is a hard link to the source.")
                     source.rename(target)
                 else:
-                    os.link(source, target)
-                    try:
+                    with publish_new(source, target):
+                        self._verify_source(source, source_text)
+                        self._verify_source(target, source_text)
                         source.unlink()
-                    except OSError:
-                        target.unlink()
-                        raise
         except FileExistsError as exc:
             raise DuplicateObjectError(
                 f"An object already exists at '{target_relative_path}'."
@@ -583,7 +581,9 @@ class VaultService:
         )
         if record.id.startswith("external-"):
             with after_commit(target_relative_path):
-                record.title = self._parse_text(target, source_text).title
+                moved = self._parse_text(target, source_text)
+                record.title = moved.title
+                record.updated_at = moved.updated_at
         self._index_after_write(record, target_relative_path)
         self.log_write("shardmind.move_object", record.id, "move", True, target_relative_path)
         return record, target_relative_path
@@ -1368,7 +1368,8 @@ class VaultService:
                 tmp.write(payload)
             self._ensure_within_vault(target, relative_path)
             if create:
-                os.link(tmp_path, target)
+                with publish_new(tmp_path, target):
+                    pass
             else:
                 if original is not None:
                     tmp_path.chmod(target.stat().st_mode & 0o777)

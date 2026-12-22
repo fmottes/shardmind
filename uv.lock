@@ -1816,12 +1816,12 @@ semantic = [
 [package.metadata]
 requires-dist = [
     { name = "fastembed", marker = "extra == 'semantic'" },
-    { name = "filelock", specifier = ">=4.7.0" },
+    { name = "filelock", specifier = ">=3.13" },
     { name = "jsonschema" },
     { name = "mcp", specifier = ">=1.26,<1.27" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'semantic'" },
-    { name = "pyyaml", specifier = ">=6.0.5" },
+    { name = "pyyaml", specifier = ">=6.0" },
     { name = "ruff", marker = "extra == 'dev'" },
 ]
 provides-extras = ["dev", "semantic"]
