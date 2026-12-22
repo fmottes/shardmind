@@ -1094,9 +1094,9 @@ updated_at: 2026-03-18T15:45:00Z
         parsed_paths: list[str] = []
         original_parse = self.runtime.vault._safe_parse_object_path  # noqa: SLF001
 
-        def tracking_parse(path: Path) -> object:
+        def tracking_parse(path: Path, *, strict_io: bool = False) -> object:
             parsed_paths.append(path.relative_to(self.runtime.settings.vault_path).as_posix())
-            return original_parse(path)
+            return original_parse(path, strict_io=strict_io)
 
         with patch.object(
             self.runtime.vault, "_safe_parse_object_path", side_effect=tracking_parse

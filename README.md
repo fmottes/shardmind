@@ -128,7 +128,10 @@ Schema v6 binds each index to a resolved vault path. An upgrade from v5 preserve
 and refreshes external metadata on the next sync. Older recognized indexes are rebuilt
 from Markdown and their vectors are recomputed on the next sync. For an unrecognized database,
 a newer schema, or an index bound to another vault, choose a fresh `SHARDMIND_SQLITE_PATH`.
-Incremental sync compares size and modification time. Run `shardmind_reindex_all` after
+Incremental sync compares size and modification time. If directory enumeration or reading a
+Markdown file fails due to permissions or an I/O error, sync and rebuild stop before applying
+the incomplete scan. Restore access and retry. Missing files still count as deletions.
+Run `shardmind_reindex_all` after
 restoring files with preserved timestamps and sizes.
 
 Hybrid search ranks document IDs before fetching snippets and tags for the requested page.

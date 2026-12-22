@@ -725,10 +725,10 @@ class VaultService:
             rel_path = path.relative_to(self.vault_path).as_posix()
             try:
                 st = path.stat()
-            except OSError:
+            except FileNotFoundError:
                 skipped_paths.append(rel_path)
                 continue
-            parsed = self._safe_parse_object_path(path)
+            parsed = self._safe_parse_object_path(path, strict_io=True)
             if parsed is None:
                 skipped_paths.append(rel_path)
                 continue
@@ -758,7 +758,7 @@ class VaultService:
                     skipped.append(rel)
                     continue
                 st = path.stat()
-            except (OSError, RuntimeError):
+            except (FileNotFoundError, RuntimeError):
                 skipped.append(rel)
                 continue
             old = indexed.get(rel)
@@ -775,7 +775,7 @@ class VaultService:
         # Prefer existing owners over copies, regardless of their filename order.
         changed.sort(key=lambda entry: entry[1] not in indexed)
         for path, rel, mtime, size in changed:
-            parsed = self._safe_parse_object_path(path)
+            parsed = self._safe_parse_object_path(path, strict_io=True)
             if not parsed:
                 skipped.append(rel)
                 continue
@@ -838,18 +838,34 @@ class VaultService:
             return
 
     def _paper_card_paths(self) -> list[Path]:
-        base = self.vault_path / PAPER_CARD_ROOT
-        if not base.exists():
-            return []
-        return sorted(path for path in base.rglob("*.md") if path.is_file())
+        return self._markdown_paths(self.vault_path / PAPER_CARD_ROOT)
 
     def _object_paths(self) -> list[Path]:
+        return self._markdown_paths(
+            *(self.vault_path / root for root in ("archive", "library", "notes"))
+        )
+
+    def _markdown_paths(self, *roots: Path) -> list[Path]:
+        # Path.rglob can silently swallow directory errors. An incomplete scan
+        # must not be applied as deletions to the previous index.
         paths: list[Path] = []
-        for root in ("archive", "library", "notes"):
-            base = self.vault_path / root
-            if not base.exists():
+        pending = list(roots)
+        while pending:
+            folder = pending.pop()
+            try:
+                if folder.resolve() != self._resolved_vault_path / folder.relative_to(
+                    self.vault_path
+                ):
+                    continue
+                entries = os.scandir(folder)
+            except FileNotFoundError:
                 continue
-            paths.extend(path for path in base.rglob("*.md") if path.is_file())
+            with entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(Path(entry.path))
+                    elif Path(entry.name).match("*.md") and entry.is_file():
+                        paths.append(Path(entry.path))
         return sorted(paths)
 
     def _scan_for_object(self, object_id: str) -> tuple[ObjectRecord, str] | None:
@@ -960,12 +976,16 @@ class VaultService:
                 return paper_card.id
         return None
 
-    def _safe_parse_object_path(self, path: Path) -> tuple[ObjectRecord, str] | None:
+    def _safe_parse_object_path(
+        self, path: Path, *, strict_io: bool = False
+    ) -> tuple[ObjectRecord, str] | None:
         try:
             record = self._parse_object_path(path)
-        except OSError:
+        except (FileNotFoundError, ValueError):
             return None
-        except ValueError:
+        except OSError:
+            if strict_io:
+                raise
             return None
         return record, path.relative_to(self.vault_path).as_posix()
 

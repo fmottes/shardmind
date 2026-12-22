@@ -269,6 +269,36 @@ class ReviewTests(unittest.TestCase):
             file.write_text(original.replace('"original"', title))
             self.assertIn(path, self.t.sync_index()["result"]["skipped_paths"])
 
+    def test_incomplete_directory_scan_keeps_index(self):
+        note, path = self.r.vault.create_note("body")
+        folder = (self.v / path).parent
+        scandir = os.scandir
+
+        def denied(base):
+            if Path(base) == folder:
+                raise PermissionError("temporarily inaccessible")
+            return scandir(base)
+
+        with patch("os.scandir", side_effect=denied):
+            for operation in (self.r.vault.sync_index, self.r.vault.rebuild_index):
+                with self.assertRaises(PermissionError):
+                    operation()
+                self.assertEqual(self.r.index.get_path(note.id), path)
+        self.assertEqual(self.r.vault.sync_index()["unchanged"], 1)
+        (self.v / path).unlink()
+        self.assertEqual(self.r.vault.sync_index()["removed"], 1)
+
+    def test_temporary_file_read_error_keeps_index(self):
+        note, path = self.r.vault.create_note("body")
+        target = self.v / path
+        target.write_text(target.read_text() + "more text")
+        with patch.object(Path, "read_bytes", side_effect=OSError(errno.EIO, "read error")):
+            for operation in (self.r.vault.sync_index, self.r.vault.rebuild_index):
+                with self.assertRaises(OSError):
+                    operation()
+                self.assertEqual(self.r.index.get_path(note.id), path)
+        self.assertEqual(self.r.vault.sync_index()["updated"], 1)
+
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
         with closing(sqlite3.connect(db)) as con:
