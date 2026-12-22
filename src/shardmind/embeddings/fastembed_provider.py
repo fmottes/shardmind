@@ -15,6 +15,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -55,7 +56,7 @@ class FastEmbedEmbeddingProvider:
         document_prefix: str | None = None,
         dimensions: int | None = None,
         isolate_process: bool | None = None,
-        timeout_seconds: float = 120.0,
+        timeout_seconds: float | None = None,
     ) -> None:
         clean_model = model_name.strip()
         if not clean_model:
@@ -65,9 +66,12 @@ class FastEmbedEmbeddingProvider:
         if dimensions is not None and dimensions <= 0:
             raise ValueError("dimensions must be positive when provided.")
         default_q, default_d = default_model_prefixes(clean_model)
-        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+        if timeout_seconds is not None and (
+            not math.isfinite(timeout_seconds) or timeout_seconds <= 0
+        ):
             raise ValueError("timeout_seconds must be finite and positive.")
         self._timeout_seconds = timeout_seconds
+        self._ipc: ThreadPoolExecutor | None = None
         self._model_name = clean_model
         self._cache_dir = cache_dir
         self._idle_unload_seconds = idle_unload_seconds
@@ -163,7 +167,6 @@ class FastEmbedEmbeddingProvider:
 
     def _embed_texts(self, texts: list[str], *, label: str) -> list[list[float]]:
         with self._lock:
-            self._cancel_timer_locked()
             try:
                 if self._closed:
                     raise EmbeddingUnavailableError("FastEmbed provider is closed.")
@@ -194,6 +197,13 @@ class FastEmbedEmbeddingProvider:
         except Exception as exc:
             raise EmbeddingError(f"FastEmbed {label} embedding failed: {exc}") from exc
 
+    def _request_timeout(self, count: int) -> float:
+        if self._timeout_seconds is not None:
+            return self._timeout_seconds
+        # A cold worker may have to download the model. Scale compute time
+        # with the batch while keeping warm, single-query failures bounded.
+        return (0.0 if self._worker_model_loaded else 900.0) + 120.0 * math.ceil(count / 16)
+
     def _embed_via_worker_locked(self, texts: list[str]) -> list[list[float]]:
         worker = self._ensure_worker_locked()
         assert worker.stdin is not None and worker.stdout is not None
@@ -204,32 +214,27 @@ class FastEmbedEmbeddingProvider:
                 "dimensions": self._requested_dimensions,
             }
         )
-        # The idle timer is suspended during inference. Bound both pipe writes
-        # and reads without trying to acquire the lock held by this caller.
-        expired = threading.Event()
+        # Reuse one I/O thread for the worker's lifetime. Run both pipe
+        # operations there, since a stalled worker may also stop reading stdin.
+        reader, writer = worker.stdout, worker.stdin
 
-        def abort_request() -> None:
-            expired.set()
+        def exchange() -> str:
+            writer.write(request + "\n")
+            writer.flush()
+            return reader.readline()
+
+        if self._ipc is None:
+            self._ipc = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fastembed-ipc")
+        response = self._ipc.submit(exchange)
+        try:
+            response_line = response.result(timeout=self._request_timeout(len(texts)))
+        except TimeoutError as exc:
             with contextlib.suppress(OSError):
                 worker.kill()
-
-        watchdog = threading.Timer(self._timeout_seconds, abort_request)
-        watchdog.daemon = True
-        watchdog.start()
-        try:
-            try:
-                worker.stdin.write(request + "\n")
-                worker.stdin.flush()
-                response_line = worker.stdout.readline()
-            finally:
-                watchdog.cancel()
-                watchdog.join()
-            if expired.is_set():
-                raise TimeoutError
+            self._terminate_worker_locked()
+            raise EmbeddingError("FastEmbed worker request timed out.") from exc
         except OSError as exc:
             self._terminate_worker_locked()
-            if expired.is_set():
-                raise EmbeddingError("FastEmbed worker request timed out.") from exc
             raise EmbeddingError(f"FastEmbed worker IPC failed: {exc}") from exc
         if not response_line:
             self._terminate_worker_locked()
@@ -343,6 +348,9 @@ class FastEmbedEmbeddingProvider:
         worker = self._worker
         self._worker = None
         self._worker_model_loaded = False
+        if self._ipc is not None:
+            self._ipc.shutdown(wait=True)
+            self._ipc = None
         if worker is None:
             return
         if worker.poll() is None and worker.stdin is not None:
@@ -386,7 +394,9 @@ class FastEmbedEmbeddingProvider:
 
     def _mark_used_locked(self) -> None:
         self._last_used = time.monotonic()
-        self._cancel_timer_locked()
+        # An existing timer will recheck the updated timestamp under the lock.
+        if self._unload_timer is not None:
+            return
         if self._idle_unload_seconds > 0 and not self._closed and self._has_active_runtime_locked():
             self._schedule_unload_locked(self._idle_unload_seconds)
 

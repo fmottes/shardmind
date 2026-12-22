@@ -110,7 +110,7 @@ class Settings:
     embedding_api_key: str = ""
     embedding_cache_dir: Path | None = None
     embedding_idle_seconds: float = 300.0
-    embedding_timeout_seconds: float = 120.0
+    embedding_timeout_seconds: float | None = None
     embedding_dimensions: int | None = None
     embedding_query_prefix: str | None = None
     embedding_document_prefix: str | None = None
@@ -149,12 +149,12 @@ class Settings:
             os.environ.get("SHARDMIND_EMBEDDING_IDLE_SECONDS") or "",
             300.0,
         )
-        embedding_timeout_seconds = _parse_non_negative_float(
-            "SHARDMIND_EMBEDDING_TIMEOUT_SECONDS",
-            os.environ.get("SHARDMIND_EMBEDDING_TIMEOUT_SECONDS", ""),
-            120.0,
+        timeout_key = "SHARDMIND_EMBEDDING_TIMEOUT_SECONDS"
+        timeout_raw = os.environ.get(timeout_key, "").strip()
+        embedding_timeout_seconds = (
+            _parse_non_negative_float(timeout_key, timeout_raw, 0) if timeout_raw else None
         )
-        if not embedding_timeout_seconds:
+        if embedding_timeout_seconds == 0:
             raise ValueError("SHARDMIND_EMBEDDING_TIMEOUT_SECONDS must be positive.")
         embedding_dimensions = _parse_optional_positive_int(
             "SHARDMIND_EMBEDDING_DIMENSIONS",

@@ -47,6 +47,9 @@ def create_embedding_provider(settings: Settings) -> EmbeddingProvider | None:
             base_url=settings.embedding_url,
             model=settings.embedding_model,
             api_key=settings.embedding_api_key,
+            timeout_seconds=30.0
+            if settings.embedding_timeout_seconds is None
+            else settings.embedding_timeout_seconds,
             query_prefix=settings.embedding_query_prefix,
             document_prefix=settings.embedding_document_prefix,
             dimensions=settings.embedding_dimensions,

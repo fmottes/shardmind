@@ -511,7 +511,11 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 self.assertEqual(len(docs), 2)
                 self.assertAlmostEqual(dot_product(docs[0], docs[0]), 1.0, places=6)
 
+                ipc = provider._ipc
+                timer = provider._unload_timer
                 query = provider.embed_query("alpha")
+                self.assertIs(provider._ipc, ipc)
+                self.assertIs(provider._unload_timer, timer)
                 self.assertEqual(len(query), 4)
                 self.assertAlmostEqual(dot_product(query, query), 1.0, places=6)
 
@@ -573,6 +577,17 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 self.assertFalse(provider.is_loaded)
                 self.assertIsNone(provider._worker)  # noqa: SLF001
                 provider.close()
+
+    def test_timeout_defaults_allow_cold_start_and_large_batches(self) -> None:
+        provider = FastEmbedEmbeddingProvider()
+        self.addCleanup(provider.close)
+        cold = provider._request_timeout(1)
+        provider._worker_model_loaded = True
+        self.assertGreater(cold, provider._request_timeout(1))
+        self.assertGreater(provider._request_timeout(64), provider._request_timeout(1))
+        explicit = FastEmbedEmbeddingProvider(timeout_seconds=42)
+        self.addCleanup(explicit.close)
+        self.assertEqual(explicit._request_timeout(64), 42)
 
     def test_stalled_worker_times_out_and_is_reaped(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -711,6 +726,8 @@ class SettingsAndFactoryTest(unittest.TestCase):
             ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "abc"),
             ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "nan"),
             ("SHARDMIND_EMBEDDING_IDLE_SECONDS", "inf"),
+            ("SHARDMIND_EMBEDDING_TIMEOUT_SECONDS", "0"),
+            ("SHARDMIND_EMBEDDING_TIMEOUT_SECONDS", "inf"),
             ("SHARDMIND_EMBEDDING_DIMENSIONS", "0"),
             ("SHARDMIND_MIN_SEMANTIC_SCORE", "1.5"),
             ("SHARDMIND_MIN_SEMANTIC_SCORE", "nan"),
@@ -720,6 +737,24 @@ class SettingsAndFactoryTest(unittest.TestCase):
                 with patch.dict("os.environ", {key: bad_val}, clear=True):
                     with self.assertRaises(ValueError):
                         Settings.load()
+
+    def test_http_uses_configured_timeout(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "SHARDMIND_EMBEDDING_BACKEND": "openai-compat",
+                "SHARDMIND_EMBEDDING_URL": "http://localhost/v1",
+                "SHARDMIND_EMBEDDING_MODEL": "test",
+                "SHARDMIND_EMBEDDING_TIMEOUT_SECONDS": "23.5",
+            },
+            clear=True,
+        ):
+            provider = create_embedding_provider(Settings.load())
+        assert isinstance(provider, OpenAICompatEmbeddingProvider)
+        with patch("urllib.request.urlopen", side_effect=TimeoutError) as request:
+            with self.assertRaises(EmbeddingError):
+                provider.embed_query("hello")
+        self.assertEqual(request.call_args.kwargs["timeout"], 23.5)
 
     def test_factory_creates_expected_providers(self) -> None:
         base = dict(
