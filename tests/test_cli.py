@@ -59,7 +59,10 @@ class CLITest(unittest.TestCase):
                 0,
             )
         broken = self.root / "vault" / "notes" / "inbox" / "broken.md"
-        broken.write_text("not frontmatter", encoding="utf-8")
+        broken.write_text(
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
+            encoding="utf-8",
+        )
 
         out = io.StringIO()
         err = io.StringIO()
@@ -179,7 +182,7 @@ class CLITest(unittest.TestCase):
         duplicate_path = self.root / "vault" / "library" / "papers" / "duplicate-card.md"
         duplicate_text = (
             original_path.read_text(encoding="utf-8")
-            .replace(created["result"]["id"], "paper-dup2026cite-0001")
+            .replace(created["result"]["id"], "paper-" + "d" * 32)
             .replace("Original Card", "Duplicate Card")
         )
         duplicate_path.write_text(duplicate_text, encoding="utf-8")

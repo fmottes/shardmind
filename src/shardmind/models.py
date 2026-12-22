@@ -7,9 +7,12 @@ from pathlib import PurePosixPath
 from typing import Any
 
 
-def path_reference_fields(path: str) -> dict[str, str]:
+def path_reference_fields(path: str, object_id: str) -> dict[str, str]:
     basename = PurePosixPath(path).stem
-    return {"wikilink": basename}
+    return {
+        "wikilink": basename,
+        "ownership": "external" if object_id.startswith("external-") else "managed",
+    }
 
 
 def titled_fields(object_type: str, title: str) -> dict[str, str]:
@@ -45,7 +48,7 @@ class Note:
             "type": self.type,
             "path": path,
             **titled_fields(self.type, self.title),
-            **path_reference_fields(path),
+            **path_reference_fields(path, self.id),
             "frontmatter": {
                 "title": self.title,
                 "tags": list(self.tags),
@@ -112,7 +115,7 @@ class PaperCard:
             "type": self.type,
             "path": path,
             **titled_fields(self.type, self.title),
-            **path_reference_fields(path),
+            **path_reference_fields(path, self.id),
             "frontmatter": frontmatter,
             "sections": asdict(self.sections),
         }
@@ -136,5 +139,5 @@ class SearchResult:
         payload = asdict(self)
         payload.pop("title")
         payload.update(titled_fields(self.type, self.title))
-        payload.update(path_reference_fields(self.path))
+        payload.update(path_reference_fields(self.path, self.id))
         return payload

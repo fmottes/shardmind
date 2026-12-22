@@ -17,7 +17,9 @@ LOGGER = logging.getLogger(__name__)
 SERVER_INSTRUCTIONS = (
     "ShardMind is a local-first research memory and citation graph backed by canonical "
     "Markdown files and a derived SQLite index. It stores typed notes (note-...) and "
-    "paper cards (paper-...). Use shardmind_search or shardmind_list_objects to discover "
+    "paper cards (paper-...) and external Markdown (external-...). For external files pass "
+    "the revision from shardmind_get_object as expected_revision for mutations. "
+    "Use shardmind_search or shardmind_list_objects to discover "
     "IDs and check for duplicates, shardmind_get_object to read one item, "
     "shardmind_get_context to assemble token-budgeted multi-document context in one call, "
     "and shardmind_get_links to inspect citations, backlinks, and unresolved links. "

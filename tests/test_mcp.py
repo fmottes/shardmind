@@ -212,7 +212,10 @@ class MCPToolsTest(unittest.TestCase):
         )
         self.assertTrue(created["ok"])
         bad = self.runtime.settings.vault_path / "notes" / "inbox" / "broken.md"
-        bad.write_text("not frontmatter", encoding="utf-8")
+        bad.write_text(
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
+            encoding="utf-8",
+        )
 
         rebuilt = self.runtime.tools.reindex_all()
         self.assertTrue(rebuilt["ok"])
@@ -642,7 +645,10 @@ class MCPToolsTest(unittest.TestCase):
         destination.parent.mkdir(parents=True, exist_ok=True)
         source.replace(destination)
         bad = self.runtime.settings.vault_path / "notes" / "inbox" / "broken.md"
-        bad.write_text("not frontmatter", encoding="utf-8")
+        bad.write_text(
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
+            encoding="utf-8",
+        )
 
         fetched = self.runtime.tools.get_object(created["result"]["id"])
         self.assertTrue(fetched["ok"])

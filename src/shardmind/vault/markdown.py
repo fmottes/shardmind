@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import asdict
+
+import yaml
 
 from shardmind.models import (
     Note,
@@ -17,181 +20,66 @@ from shardmind.models import (
 )
 from shardmind.paper_cards import PAPER_CARD_SECTION_HEADINGS, PAPER_CARD_SECTION_TITLES
 
-_INTEGER_RE = re.compile(r"^-?\d+$")
 _FENCE_OPEN_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})")
+_HEADER = re.compile(r"\A\ufeff?---[ \t]*\r?\n(.*?)^---[ \t]*(?:\r?\n|\Z)", re.S | re.M)
+
+
+def split_document(text: str) -> tuple[str | None, str]:
+    """Return exact YAML (excluding delimiters) and body, retaining line endings."""
+    match = _HEADER.match(text)
+    if match is None:
+        return None, text.removeprefix("\ufeff")
+    return match[1], text[match.end() :]
 
 
 def parse_frontmatter(raw: str) -> dict[str, object]:
-    lines = raw.splitlines()
-    parsed, _ = _parse_mapping(lines, 0, 0)
-    return parsed
-
-
-def _parse_mapping(
-    lines: list[str], start_index: int, indent: int
-) -> tuple[dict[str, object], int]:
-    data: dict[str, object] = {}
-    index = start_index
-    while index < len(lines):
-        line = lines[index]
-        if not line.strip():
-            index += 1
-            continue
-        current_indent = _indent_level(line)
-        if current_indent < indent:
-            break
-        if current_indent > indent:
-            raise ValueError("Invalid frontmatter indentation.")
-        stripped = line[indent:]
-        key, separator, remainder = stripped.partition(":")
-        if separator == "":
-            raise ValueError(f"Invalid frontmatter line: {line}")
-        key = key.strip()
-        value = remainder.lstrip()
-        if value:
-            data[key] = _parse_scalar(value)
-            index += 1
-            continue
-        next_index = _next_non_empty(lines, index + 1)
-        if next_index is None:
-            data[key] = ""
-            index += 1
-            continue
-        next_indent = _indent_level(lines[next_index])
-        if next_indent == indent and lines[next_index][indent:].startswith("- "):
-            data[key], index = _parse_list(lines, next_index, indent, allow_sibling_key=True)
-            continue
-        if next_indent <= indent:
-            data[key] = ""
-            index += 1
-            continue
-        if lines[next_index][next_indent:].startswith("- "):
-            data[key], index = _parse_list(lines, next_index, next_indent)
-            continue
-        data[key], index = _parse_mapping(lines, next_index, next_indent)
-    return data, index
-
-
-def _parse_list(
-    lines: list[str],
-    start_index: int,
-    indent: int,
-    *,
-    allow_sibling_key: bool = False,
-) -> tuple[list[object], int]:
-    items: list[object] = []
-    index = start_index
-    while index < len(lines):
-        line = lines[index]
-        if not line.strip():
-            index += 1
-            continue
-        current_indent = _indent_level(line)
-        if current_indent < indent:
-            break
-        if allow_sibling_key and current_indent == indent and not line[indent:].startswith("- "):
-            break
-        if current_indent != indent or not line[indent:].startswith("- "):
-            raise ValueError("Invalid list indentation in frontmatter.")
-        items.append(_parse_scalar(line[indent + 2 :].strip()))
-        index += 1
-    return items, index
-
-
-def _parse_scalar(value: str) -> object:
-    stripped = value.strip()
-    if stripped == "":
-        return ""
-    if len(stripped) >= 2 and stripped.startswith('"') and stripped.endswith('"'):
-        try:
-            return json.loads(stripped)
-        except json.JSONDecodeError:
-            return stripped
-    if len(stripped) >= 2 and stripped.startswith("'") and stripped.endswith("'"):
-        return stripped[1:-1].replace("''", "'")
-    lowered = stripped.lower()
-    if lowered in {"true", "false"}:
-        return lowered == "true"
-    if lowered in {"null", "~"}:
-        return None
-    if _INTEGER_RE.match(stripped):
-        return int(stripped)
-    if stripped.startswith("[") and stripped.endswith("]"):
-        inline_list = _parse_inline_list(stripped)
-        if inline_list is not None:
-            return inline_list
-    return stripped
-
-
-def _parse_inline_list(value: str) -> list[object] | None:
+    # Read scalars as strings, including ISO timestamps and tags like 'yes'.
+    # Only the publication year has integer semantics.
     try:
-        parsed = json.loads(value)
-    except json.JSONDecodeError:
-        parsed = None
-    if isinstance(parsed, list):
-        return parsed
-    inner = value[1:-1].strip()
-    if inner == "":
-        return []
-    return [_parse_scalar(item) for item in _split_inline_list(inner)]
+        node = yaml.compose(raw, Loader=yaml.BaseLoader)
+    except (yaml.YAMLError, RecursionError) as exc:
+        # Tolerate a malformed quoted scalar on a single line in older files.
+        # Metadata patches still require a valid mapping in the original text.
+        if isinstance(exc, yaml.MarkedYAMLError) and exc.problem_mark:
+            lines = raw.splitlines(keepends=True)
+            i = exc.problem_mark.line
+            if i < len(lines):
+                match = re.fullmatch(r'([\w-]+:\s*)(".*")', lines[i].rstrip())
+                if match and not match[2].startswith('"\\'):
+                    lines[i] = match[1] + json.dumps(match[2]) + "\n"
+                    return parse_frontmatter("".join(lines))
+        raise ValueError("Invalid YAML frontmatter.") from exc
+    if node is None:
+        return {}
+    if not isinstance(node, yaml.MappingNode):
+        raise ValueError("Expected YAML frontmatter mapping.")
 
+    def scalar(item: object) -> str:
+        if not isinstance(item, yaml.ScalarNode):
+            return ""
+        if item.style is None and item.value.lower() in {"null", "~"}:
+            return ""
+        return str(item.value)
 
-def _split_inline_list(value: str) -> list[str]:
-    items: list[str] = []
-    current: list[str] = []
-    quote: str | None = None
-    escaped = False
-    for char in value:
-        if escaped:
-            current.append(char)
-            escaped = False
-            continue
-        if quote is not None:
-            current.append(char)
-            if quote == '"' and char == "\\":
-                escaped = True
-            elif char == quote:
-                quote = None
-            continue
-        if char in {"'", '"'}:
-            quote = char
-            current.append(char)
-            continue
-        if char == ",":
-            items.append("".join(current).strip())
-            current = []
-            continue
-        current.append(char)
-    items.append("".join(current).strip())
-    return items
-
-
-def _next_non_empty(lines: list[str], start_index: int) -> int | None:
-    for index in range(start_index, len(lines)):
-        if lines[index].strip():
-            return index
-    return None
-
-
-def _indent_level(line: str) -> int:
-    return len(line) - len(line.lstrip(" "))
+    values: dict[str, object] = {}
+    for key, value in node.value:
+        name = scalar(key)
+        if isinstance(value, yaml.SequenceNode):
+            values[name] = [scalar(item) for item in value.value]
+        elif isinstance(value, yaml.MappingNode):
+            values[name] = {scalar(k): scalar(v) for k, v in value.value}
+        elif name == "year" and re.fullmatch(r"-?\d+", scalar(value)):
+            values[name] = int(scalar(value))
+        else:
+            values[name] = scalar(value)
+    return values
 
 
 def _split_frontmatter(markdown_text: str) -> tuple[dict[str, object], str]:
-    normalized = markdown_text.replace("\r\n", "\n").replace("\r", "\n")
-    if not normalized.startswith("---\n"):
+    raw, body = split_document(markdown_text)
+    if raw is None:
         raise ValueError("Markdown object is missing frontmatter.")
-    lines = normalized.split("\n")
-    closing_index: int | None = None
-    for index in range(1, len(lines)):
-        if lines[index] == "---":
-            closing_index = index
-            break
-    if closing_index is None:
-        raise ValueError("Markdown object is missing frontmatter.")
-    frontmatter_raw = "\n".join(lines[1:closing_index])
-    body = "\n".join(lines[closing_index + 1 :])
-    return parse_frontmatter(frontmatter_raw), body
+    return parse_frontmatter(raw), body.replace("\r\n", "\n").replace("\r", "\n")
 
 
 def parse_note(markdown_text: str) -> Note:
@@ -204,38 +92,38 @@ def parse_sections(
     *,
     allowed_headings: set[str] | frozenset[str] | None = None,
 ) -> dict[str, str]:
-    sections: dict[str, str] = {}
-    current_heading: str | None = None
-    current_lines: list[str] = []
-    fence_char: str | None = None
-    fence_len = 0
-    for raw_line in markdown_body.lstrip("\n").splitlines():
-        if fence_char is not None:
-            current_lines.append(raw_line)
-            if _is_closing_fence(raw_line, fence_char, fence_len):
-                fence_char = None
-                fence_len = 0
+    spans = list(heading_spans(markdown_body, allowed_headings))
+    result = {}
+    for i, (label, _, start) in enumerate(spans):
+        end = spans[i + 1][1] if i + 1 < len(spans) else len(markdown_body)
+        if label in result:
+            raise ValueError(f"Repeated paper heading '{label}'.")
+        result[label] = markdown_body[start:end].strip()
+    return result
+
+
+def heading_spans(
+    body: str, allowed: set[str] | frozenset[str] | None = frozenset(PAPER_CARD_SECTION_HEADINGS)
+) -> Iterator[tuple[str, int, int]]:
+    offset = 0
+    fence = ""
+    for line in body.splitlines(keepends=True):
+        start = offset
+        offset += len(line)
+        raw = line.rstrip("\r\n")
+        if fence:
+            if _is_closing_fence(raw, fence[0], len(fence)):
+                fence = ""
             continue
-        fence_match = _FENCE_OPEN_RE.match(raw_line)
-        if fence_match is not None:
-            fence = fence_match.group(2)
-            if not (fence[0] == "`" and "`" in raw_line[fence_match.end() :]):
-                fence_char = fence[0]
-                fence_len = len(fence)
-                current_lines.append(raw_line)
-                continue
-        if raw_line.startswith("# "):
-            heading = raw_line[2:].strip()
-            if allowed_headings is None or heading in allowed_headings:
-                if current_heading is not None:
-                    sections[current_heading] = "\n".join(current_lines).strip()
-                current_heading = heading
-                current_lines = []
-                continue
-        current_lines.append(raw_line)
-    if current_heading is not None:
-        sections[current_heading] = "\n".join(current_lines).strip()
-    return sections
+        match = _FENCE_OPEN_RE.match(raw)
+        if match:
+            marker = match[2]
+            if marker[0] != "`" or "`" not in raw[match.end() :]:
+                fence = marker
+        if raw.startswith("# "):
+            label = raw[2:].strip()
+            if allowed is None or label in allowed:
+                yield label, start, start + len(raw)
 
 
 def _is_closing_fence(line: str, fence_char: str, fence_len: int) -> bool:
@@ -253,6 +141,10 @@ def parse_paper_card(markdown_text: str) -> PaperCard:
 
 def parse_object(markdown_text: str) -> ObjectRecord:
     frontmatter, body = _split_frontmatter(markdown_text)
+    return object_from_parts(frontmatter, body)
+
+
+def object_from_parts(frontmatter: dict[str, object], body: str) -> ObjectRecord:
     object_type = str(frontmatter.get("type", ""))
     if object_type == "paper-card":
         return _paper_card_from_parts(frontmatter, body)

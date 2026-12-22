@@ -214,7 +214,10 @@ class IndexServiceTest(unittest.TestCase):
         note, path = self.runtime.vault.create_note(title="Safe note", content="body")
         self.runtime.index.reindex_object(note, path)
         bad_path = self.runtime.settings.vault_path / "notes" / "inbox" / "broken.md"
-        bad_path.write_text("not frontmatter", encoding="utf-8")
+        bad_path.write_text(
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
+            encoding="utf-8",
+        )
 
         with self.assertRaises(ValueError):
             self.runtime.vault.list_objects_strict()

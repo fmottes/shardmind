@@ -58,6 +58,7 @@ strict_equality = true
 [[tool.mypy.overrides]]
 module = [
     "jsonschema",
+    "yaml",
     "jsonschema.*",
     "mcp",
     "mcp.*",

@@ -149,7 +149,7 @@ class LiveReconciler:
                             "path": doc_path,
                             "updated_at": str(candidate["updated_at"]),
                             **titled_fields(obj_type, title),
-                            **path_reference_fields(doc_path),
+                            **path_reference_fields(doc_path, doc_id),
                         }
                     )
                     continue
@@ -178,7 +178,7 @@ class LiveReconciler:
                         "path": path,
                         "updated_at": record.updated_at,
                         **titled_fields(record.type, record.title),
-                        **path_reference_fields(path),
+                        **path_reference_fields(path, doc_id),
                     }
                 )
             if not stale_found:
@@ -314,7 +314,7 @@ class LiveReconciler:
             "type": obj_type,
             "path": path,
             **titled_fields(obj_type, title),
-            **path_reference_fields(path),
+            **path_reference_fields(path, doc_id),
             "sections": list(sections),
         }
 
@@ -881,7 +881,7 @@ class LiveReconciler:
                     "type": record.type,
                     "path": path,
                     **titled_fields(record.type, record.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, doc_id),
                     "source": source,
                     "hops": hops,
                     "score": round(score, 6),

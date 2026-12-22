@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import cast
+from uuid import uuid4
 
 from filelock import FileLock
 
@@ -35,13 +36,16 @@ from shardmind.paper_cards import ENRICHABLE_PAPER_CARD_SECTIONS
 from shardmind.schemas import SchemaStore
 from shardmind.tags import normalize_tag_list
 from shardmind.vault.bootstrap import VAULT_DIRS, bootstrap_vault
+from shardmind.vault.external import external_id, identity_path, read_external
 from shardmind.vault.ids import note_id, paper_card_id, short_id, slugify
 from shardmind.vault.markdown import (
-    parse_object,
-    parse_paper_card,
+    object_from_parts,
+    parse_frontmatter,
     render_note,
     render_paper_card,
+    split_document,
 )
+from shardmind.vault.patches import patch_document, validate_paper_text
 from shardmind.vault.writes import after_commit, revision, serialized, warn
 
 DESTINATIONS = {"inbox", "scratch", "daily"}
@@ -192,7 +196,9 @@ class VaultService:
             object_id=object_id,
             relative_path=relative_path,
         )
-        self._write_new_object(target_relative_path, render_paper_card(paper_card))
+        payload = render_paper_card(paper_card)
+        validate_paper_text(payload, paper_card)
+        self._write_new_object(target_relative_path, payload)
         self._index_after_write(paper_card, target_relative_path)
         self.log_write(
             "shardmind.create_paper_card",
@@ -214,15 +220,14 @@ class VaultService:
         if section not in (None, "", "content", "Content"):
             raise InvalidInputError("Appending currently supports only the Content section.")
         note, relative_path = self.read_note(note_id_value)
-        source_text = self.source_text(note, relative_path, expected_revision)
+        source_text = self._mutation_source(note, relative_path, expected_revision)
         appended = content.strip()
         if not appended:
             raise InvalidInputError("Append content must not be empty.")
         existing = note.sections.content.rstrip()
         note.sections.content = f"{existing}\n\n{appended}".strip()
         note.updated_at = self._timestamp(self._now())
-        self.schema_store.validate_note(note)
-        self._write_object(relative_path, render_note(note), original=source_text)
+        self._patch(note, relative_path, source_text, [], append=appended)
         self._index_after_write(note, relative_path)
         self.log_write("shardmind.append_to_note", note.id, "append", True, relative_path)
         return note, relative_path
@@ -244,7 +249,7 @@ class VaultService:
         if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
             raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
         note, relative_path = self.read_note(note_id_value)
-        source_text = self.source_text(note, relative_path, expected_revision)
+        source_text = self._mutation_source(note, relative_path, expected_revision)
         changed = False
         updated_fields: list[str] = []
         skipped_fields: list[str] = []
@@ -289,8 +294,7 @@ class VaultService:
                     updated_fields.append("metadata.tags")
         if changed:
             note.updated_at = self._timestamp(self._now())
-            self.schema_store.validate_note(note)
-            self._write_object(relative_path, render_note(note), original=source_text)
+            self._patch(note, relative_path, source_text, updated_fields)
             self._index_after_write(note, relative_path)
             self.log_write(
                 "shardmind.edit_note",
@@ -338,7 +342,7 @@ class VaultService:
         if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
             raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
         paper_card, relative_path = self.read_paper_card(paper_card_id_value)
-        source_text = self.source_text(paper_card, relative_path, expected_revision)
+        source_text = self._mutation_source(paper_card, relative_path, expected_revision)
         changed = False
         identity_changed = False
         updated_fields: list[str] = []
@@ -398,7 +402,7 @@ class VaultService:
                     raise DuplicateObjectError(
                         "A paper card with matching title, URL, or citekey already exists."
                     )
-            self._write_object(relative_path, render_paper_card(paper_card), original=source_text)
+            self._patch(paper_card, relative_path, source_text, updated_fields)
             self._index_after_write(paper_card, relative_path)
             self.log_write(
                 "shardmind.edit_paper_card",
@@ -479,7 +483,7 @@ class VaultService:
         self, object_id: str, *, expected_revision: str | None = None
     ) -> tuple[ObjectRecord, str]:
         record, relative_path = self.read_object(object_id)
-        source_text = self.source_text(record, relative_path, expected_revision)
+        source_text = self._mutation_source(record, relative_path, expected_revision)
         target = self.vault_path / relative_path
         self._ensure_within_vault(target, relative_path)
         self._verify_source(target, source_text)
@@ -487,6 +491,7 @@ class VaultService:
             target.unlink()
         except OSError as exc:
             raise WriteFailedError(f"Could not delete object at '{relative_path}'.") from exc
+        self._retire_external_id(record, relative_path)
         self._prune_empty_parent_dirs(target.parent, stop_dir=self._prune_stop_dir(relative_path))
         if self.index is not None:
             with after_commit(relative_path):
@@ -499,7 +504,7 @@ class VaultService:
         self, object_id: str, new_relative_path: str, *, expected_revision: str | None = None
     ) -> tuple[ObjectRecord, str]:
         record, current_relative_path = self.read_object(object_id)
-        source_text = self.source_text(record, current_relative_path, expected_revision)
+        source_text = self._mutation_source(record, current_relative_path, expected_revision)
         target_relative_path = self._validate_relative_path(
             new_relative_path,
             expected_type=record.type,
@@ -540,6 +545,12 @@ class VaultService:
             source.parent,
             stop_dir=self._prune_stop_dir(current_relative_path),
         )
+        if record.id.startswith("external-"):
+            with after_commit(target_relative_path):
+                self._write_object(identity_path(target_relative_path), record.id)
+            self._retire_external_id(record, current_relative_path)
+            with after_commit(target_relative_path):
+                record.title = self._parse_text(target, source_text).title
         self._index_after_write(record, target_relative_path)
         self.log_write("shardmind.move_object", record.id, "move", True, target_relative_path)
         return record, target_relative_path
@@ -1128,19 +1139,82 @@ class VaultService:
         expected_type = self._expected_object_type(path)
         if expected_type is None:
             raise ValueError(f"Path '{path}' is outside the indexable vault roots.")
-        record: ObjectRecord
+        if "\0" in payload:
+            raise ValueError("Binary file.")
+        raw, body = split_document(payload)
+        try:
+            values = parse_frontmatter(raw) if raw else {}
+        except ValueError:
+            values = {}
+        object_id = str(values.get("id", ""))
+        if values.get("type") in ("note", "paper-card") and re.fullmatch(
+            r"(note|paper)-[0-9a-f]{32}", object_id
+        ):
+            record = object_from_parts(values, body.replace("\r\n", "\n").replace("\r", "\n"))
+            prefix = "paper-" if expected_type == "paper-card" else "note-"
+            if record.type != expected_type or not record.id.startswith(prefix):
+                raise ValueError("Managed document is in the wrong vault subtree.")
+            if (
+                isinstance(record, PaperCard)
+                and record.year is not None
+                and not 1000 <= record.year <= 3000
+            ):
+                raise ValueError("Invalid publication year.")
+            return record
         if expected_type == "paper-card":
-            record = parse_paper_card(payload)
-        else:
-            record = parse_object(payload)
-        if not record.id.strip():
-            raise ValueError(f"Path '{path}' is missing required object id.")
-        if record.type != expected_type:
-            raise ValueError(
-                f"Path '{path}' is reserved for {expected_type} objects but contains "
-                f"'{record.type}'."
-            )
-        return record
+            raise ValueError("Only paper cards are supported in library/papers.")
+        relative_path = path.relative_to(self.vault_path).as_posix()
+        return read_external(
+            payload,
+            external_id(self.vault_path, relative_path),
+            path.stem,
+            self._timestamp(datetime.fromtimestamp(path.stat().st_mtime, UTC)),
+            values,
+        )
+
+    def _retire_external_id(self, record: ObjectRecord, path: str) -> None:
+        if record.id.startswith("external-"):
+            with after_commit(path):
+                self._write_object(identity_path(path), "external-" + uuid4().hex)
+
+    def _mutation_source(
+        self, record: ObjectRecord, path: str, expected_revision: str | None
+    ) -> str:
+        if record.id.startswith("external-") and expected_revision is None:
+            raise InvalidInputError("External Markdown requires expected_revision from get_object.")
+        return self.source_text(record, path, expected_revision)
+
+    def _patch(
+        self,
+        record: ObjectRecord,
+        path: str,
+        source: str,
+        fields: list[str],
+        *,
+        append: str | None = None,
+    ) -> None:
+        if isinstance(record, Note) and not record.id.startswith("external-"):
+            self.schema_store.validate_note(record)
+        text = patch_document(source, record, fields, append=append)
+        try:
+            parsed = self._parse_text(self.vault_path / path, text)
+        except ValueError as exc:
+            raise InvalidInputError("Patch would create malformed Markdown.") from exc
+        if parsed.id != record.id or (not record.id.startswith("external-") and parsed != record):
+            raise InvalidInputError("Cannot apply this edit without altering unrelated fields.")
+        self._write_object(path, text, original=source)
+        if (
+            isinstance(record, Note)
+            and isinstance(parsed, Note)
+            and record.id.startswith("external-")
+        ):
+            record.sections = parsed.sections
+            record.title = parsed.title
+            record.tags = parsed.tags
+            with after_commit(path):
+                record.updated_at = self._timestamp(
+                    datetime.fromtimestamp((self.vault_path / path).stat().st_mtime, UTC)
+                )
 
     def _protected_dirs(self) -> set[Path]:
         return {

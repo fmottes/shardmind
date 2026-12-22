@@ -476,7 +476,10 @@ Summary here
     def test_list_indexable_objects_skips_malformed_files(self) -> None:
         note, path = self.runtime.vault.create_note(title="Indexable", content="body")
         malformed = self.runtime.settings.vault_path / "notes" / "inbox" / "broken.md"
-        malformed.write_text("not frontmatter", encoding="utf-8")
+        malformed.write_text(
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
+            encoding="utf-8",
+        )
 
         records, skipped = self.runtime.vault.list_indexable_objects()
 
@@ -618,15 +621,18 @@ Summary here
         self.assertEqual(disk_card.sections.user_notes, user_notes)
         self.assertEqual(disk_card.sections.summary, "Concise summary")
 
-    def test_list_indexable_objects_skips_plain_obsidian_note_with_frontmatter(self) -> None:
+    def test_list_indexable_objects_includes_plain_obsidian_note_with_frontmatter(self) -> None:
         note, note_path = self.runtime.vault.create_note(title="Tracked", content="body")
         obsidian_note = self.runtime.settings.vault_path / "notes" / "inbox" / "daily-plain.md"
         obsidian_note.write_text("---\ntags: [daily]\n---\n\nHello Obsidian\n", encoding="utf-8")
 
         records, skipped = self.runtime.vault.list_indexable_objects()
 
-        self.assertEqual(records, [(note, note_path)])
-        self.assertEqual(skipped, ["notes/inbox/daily-plain.md"])
+        self.assertIn((note, note_path), records)
+        self.assertEqual(skipped, [])
+        external = next(item for item, path in records if path == "notes/inbox/daily-plain.md")
+        self.assertTrue(external.id.startswith("external-"))
+        self.assertEqual(external.tags, ["daily"])
 
     def test_frontmatter_null_values_parse_to_empty_strings(self) -> None:
         markdown = """---
@@ -1068,7 +1074,7 @@ updated_at: 2026-03-18T15:45:00Z
         # Add one malformed file.
         malformed_path = "notes/inbox/broken-sync.md"
         (self.runtime.settings.vault_path / malformed_path).write_text(
-            "not valid frontmatter",
+            "---\nid: paper-11111111111111111111111111111111\ntype: paper-card\n---\n",
             encoding="utf-8",
         )
         # Add one duplicate-citekey paper card directly on disk.

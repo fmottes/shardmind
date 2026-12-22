@@ -169,3 +169,86 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("shardmind_sync_index", result["warnings"][0])
         self.assertIn("committed", (self.v / result["result"]["path"]).read_text())
         self.assertEqual(self.t.sync_index()["result"]["added"], 1)
+
+    def test_external_frontmatter_id_is_not_a_mutation_handle(self):
+        p = self.v / "notes/manual.md"
+        p.write_text("---\ntype: note\nid: 42\n---\nOther application\n")
+        self.t.sync_index()
+        result = self.t.delete_object("42")
+        self.assertTrue(p.exists(), result)
+
+    def test_unknown_properties_preserved(self):
+        n, path = self.r.vault.create_note("text")
+        p = self.v / path
+        p.write_text(p.read_text().replace("type:", 'aliases: ["preferred"]\ntype:'))
+        self.t.edit_note(n.id, add_tags=["tag"])
+        self.assertIn("preferred", p.read_text())
+
+    def test_paper_section_round_trip(self):
+        result = self.t.create_paper_card(
+            title="Card",
+            sections={
+                "summary": "intro\n# Limitations\nimportant text",
+                "limitations": "another concern",
+            },
+        )
+        if not result["ok"]:
+            self.assertEqual(result["error"]["code"], "INVALID_INPUT")
+            return
+        self.t.edit_paper_card(result["result"]["id"], add_tags=["tag"])
+        self.assertIn("important text", (self.v / result["result"]["path"]).read_text())
+
+    def test_unindexable_year_skipped(self):
+        p = self.v / "library/papers/manual.md"
+        p.write_text(
+            "---\ntype: paper-card\nid: paper-"
+            + "1" * 32
+            + "\nyear: 9999999999999999999999\n---\n# Summary\nhello"
+        )
+        result = self.t.reindex_all()
+        self.assertTrue(result["ok"], result)
+        self.assertIn("library/papers/manual.md", result["result"]["skipped_paths"])
+
+    def test_external_markdown_lifecycle(self):
+        p = self.v / "notes/plain.md"
+        original = b"# Field Notes\r\n\r\nUnstructured [[target]]\r\n"
+        p.write_bytes(original)
+        target, _ = self.r.vault.create_note("destination", relative_path="notes/target.md")
+        self.assertEqual(self.t.sync_index()["result"]["added"], 1)
+        hit = self.t.search("Unstructured")["result"]["results"][0]
+        self.assertEqual(hit["ownership"], "external")
+        oid = hit["id"]
+        self.assertEqual(hit["note_title"], "Field Notes")
+        self.assertEqual(self.t.get_links(target.id)["result"]["incoming"][0]["id"], oid)
+        self.assertIn(
+            "Unstructured", self.t.get_context(seed_ids=[target.id])["result"]["assembled"]
+        )
+        self.assertFalse(self.t.delete_object(oid)["ok"])
+        self.assertEqual(p.read_bytes(), original)
+
+        def rev():
+            return self.t.get_object(oid)["result"]["revision"]
+
+        self.assertTrue(self.t.append_to_note(oid, "more", expected_revision=rev())["ok"])
+        self.assertEqual(p.read_bytes(), original + b"\r\nmore\r\n")
+        self.assertTrue(self.t.move_object(oid, "archive/moved.md", expected_revision=rev())["ok"])
+        self.t.reindex_all()
+        self.assertEqual(self.t.get_object(oid)["result"]["path"], "archive/moved.md")
+        p.write_text("another file")
+        self.assertNotEqual(self.t.get_object(relative_path="notes/plain.md")["result"]["id"], oid)
+        self.assertTrue(self.t.delete_object(oid, expected_revision=rev())["ok"])
+        self.assertTrue(p.exists())
+        self.assertFalse((self.v / "archive/moved.md").exists())
+
+    def test_external_metadata_patch_preserves_other_bytes(self):
+        p = self.v / "notes/obsidian.md"
+        before = (
+            "---\r\n# keep\r\nid: 42\r\naliases: [A, B]\r\n"
+            "tags: [old] # keep\r\n---\r\n# One\r\n# Two"
+        )
+        p.write_bytes(before.encode())
+        obj = self.t.get_object(relative_path="notes/obsidian.md")["result"]
+        res = self.t.edit_note(obj["id"], add_tags=["new"], expected_revision=obj["revision"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(p.read_bytes(), before.replace("[old]", '["old", "new"]').encode())
+        self.assertEqual(self.t.list_tags()["result"]["tag_counts"], {"old": 1, "new": 1})

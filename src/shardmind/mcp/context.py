@@ -128,7 +128,7 @@ def format_object_for_context(
     hops: int,
 ) -> str:
     """Render a canonical ShardMind object as a compact Markdown context block."""
-    wikilink = path_reference_fields(path)["wikilink"]
+    wikilink = path_reference_fields(path, record.id)["wikilink"]
     display_title = record.title.strip() or wikilink
     if isinstance(record, Note):
         lines = [

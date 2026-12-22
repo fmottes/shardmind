@@ -20,7 +20,8 @@ from shardmind.vault.service import VaultService
 from shardmind.vault.writes import collect_warnings, revision
 
 Revision = Annotated[
-    str | None, Field(description="Revision from get_object. Reject changes since that read.")
+    str | None,
+    Field(description="Revision from get_object. Required for external Markdown."),
 ]
 
 WIKILINK_GUIDANCE = (
@@ -30,7 +31,7 @@ WIKILINK_GUIDANCE = (
 )
 OBJECT_ID_GUIDANCE = (
     "Object id returned by create, list, search, or get tools. Use note-... for notes and "
-    "paper-... for paper cards."
+    "paper-... for paper cards and external-... for external Markdown."
 )
 OBJECT_PATH_RULES = (
     "Notes may live under notes/, archive/, or library/ except library/papers/. "
@@ -257,7 +258,7 @@ class KnowledgeTools:
                     "path": path,
                     "note_title": note.title,
                     "created_at": note.created_at,
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, note.id),
                 },
             }
 
@@ -377,7 +378,7 @@ class KnowledgeTools:
                     "paper_title": paper_card.title,
                     "created_at": paper_card.created_at,
                     "duplicate_of": None,
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, paper_card.id),
                 },
             }
 
@@ -424,7 +425,7 @@ class KnowledgeTools:
                     "path": path,
                     "updated_at": note.updated_at,
                     **titled_fields(note.type, note.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, note.id),
                 },
             }
 
@@ -500,7 +501,7 @@ class KnowledgeTools:
                     "updated_fields": updated_fields,
                     "skipped_fields": skipped_fields,
                     **titled_fields(note.type, note.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, note.id),
                 },
             }
 
@@ -576,7 +577,7 @@ class KnowledgeTools:
                     "updated_fields": updated_fields,
                     "skipped_fields": skipped_fields,
                     **titled_fields(paper_card.type, paper_card.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, paper_card.id),
                 },
             }
 
@@ -682,7 +683,7 @@ class KnowledgeTools:
                     "type": record.type,
                     "path": path,
                     **titled_fields(record.type, record.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, record.id),
                     "direction": direction,
                     "outgoing": outgoing,
                     "incoming": incoming,
@@ -861,7 +862,7 @@ class KnowledgeTools:
                     "type": record.type,
                     "path": path,
                     **titled_fields(record.type, record.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, record.id),
                 },
             }
 
@@ -891,7 +892,7 @@ class KnowledgeTools:
                     "path": path,
                     "deleted": True,
                     **titled_fields(record.type, record.title),
-                    **path_reference_fields(path),
+                    **path_reference_fields(path, record.id),
                 },
             }
 
