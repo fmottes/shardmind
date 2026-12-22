@@ -595,6 +595,8 @@ def get_ego_graph(
             include_metadata=False,
         )
         for source_id, target_id in extra_edges:
+            if source_id in nodes_by_id and target_id in nodes_by_id:
+                edge_set.add((source_id, target_id))
             if source_id in neighbors_by_id:
                 neighbors_by_id[source_id].add(target_id)
             if target_id in neighbors_by_id:

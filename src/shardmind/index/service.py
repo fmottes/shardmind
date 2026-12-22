@@ -592,7 +592,9 @@ class IndexService:
         ):
             return run_lexical(limit=top_k, start_offset=offset), "lexical"
 
-        candidate_k = max(top_k + offset, min(500, (top_k + offset) * 3))
+        # RRF depends on both ranks, even for hits deep in the other list.
+        # Keep the candidate pool independent of page size and offset.
+        candidate_k = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
         lexical_hits = run_lexical(limit=candidate_k, start_offset=0)
         try:
             semantic_hits = run_semantic(limit=candidate_k)

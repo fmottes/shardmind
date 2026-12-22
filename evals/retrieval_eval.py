@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Literal
 from unittest.mock import patch
@@ -162,6 +163,12 @@ def run_retrieval_eval(
                     id_to_key[doc_id] = obj["key"]
                 index_seconds = time.perf_counter() - t_index_start
 
+                # The fixture uses a fresh index with exactly one embedding configuration.
+                connection = runtime.index.connection
+                assert connection is not None
+                embedded = connection.execute(
+                    "SELECT COUNT(DISTINCT document_id) FROM embeddings"
+                ).fetchone()[0]
                 t_query_start = time.perf_counter()
                 case_results: list[dict[str, Any]] = []
                 for case in cases:
@@ -210,6 +217,7 @@ def run_retrieval_eval(
                             "id": case["id"],
                             "category": case["category"],
                             "tool": tool,
+                            "effective_mode": raw_res["search_mode"] or "seed_only",
                             "expected_keys": list(case["expected_keys"]),
                             "returned_keys": [id_to_key.get(i, i) for i in ranked_ids],
                             "false_positives": metrics["false_positives"],
@@ -231,11 +239,19 @@ def run_retrieval_eval(
     for item in case_results:
         by_category.setdefault(item["category"], []).append(item)
 
+    modes = Counter(item["effective_mode"] for item in case_results)
+    requested = search_mode or "hybrid"
+    degraded = embedding_backend != "none" and (
+        embedded < len(objects) or (requested == "hybrid" and modes["lexical"] > 0)
+    )
     return {
+        "effective_modes": dict(modes),
+        "embedding_coverage": {"documents": embedded, "total": len(objects)},
+        "degraded": degraded,
         "embedding_backend": embedding_backend,
         "embedding_model": embedding_model,
         "min_semantic_score": min_semantic_score,
-        "search_mode": search_mode or "hybrid",
+        "search_mode": requested,
         "index_seconds": round(index_seconds, 4),
         "query_seconds": round(query_seconds, 4),
         "overall": _aggregate(case_results),
@@ -245,11 +261,16 @@ def run_retrieval_eval(
 
 
 def _format_table(report: dict[str, Any], *, verbose: bool) -> str:
+    coverage = report["embedding_coverage"]
+    modes = ", ".join(f"{name}={n}" for name, n in sorted(report["effective_modes"].items()))
     lines = [
+        f"{'DEGRADED | ' if report['degraded'] else ''}"
+        f"Embedded {coverage['documents']}/{coverage['total']} documents "
+        f"| Effective {modes}",
         (
             f"Backend: {report['embedding_backend']} "
             f"| Model: {report['embedding_model'] or 'default'} "
-            f"| Mode: {report['search_mode']} "
+            f"| Requested: {report['search_mode']} "
             f"| Index: {report['index_seconds']:.3f}s "
             f"| Queries: {report['query_seconds']:.3f}s"
         ),

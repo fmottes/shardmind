@@ -220,7 +220,7 @@ def search_documents(
                 d.path,
                 d.tags,
                 chunks_fts.section_name AS section_name,
-                chunks_fts.content AS content,
+                substr(chunks_fts.content,1,200) AS content,
                 snippet(chunks_fts, 2, '', '', '...', 24) AS snippet,
                 bm25(chunks_fts) * CASE chunks_fts.section_name
                     WHEN 'Title' THEN 2.0

@@ -461,8 +461,9 @@ class LiveReconciler:
             explicit_records[seed_id] = self.vault.read_object(seed_id)
 
         search_hits: list[SearchResult] = []
+        effective_mode: SearchMode | None = None
         if query is not None:
-            search_hits = self.search_live_results(
+            search_hits, effective_mode = self.search_live_results_with_mode(
                 query=query,
                 object_types=object_types,
                 path_scope=path_scope,
@@ -486,6 +487,7 @@ class LiveReconciler:
         if not seed_weights:
             return {
                 "assembled": "",
+                "search_mode": effective_mode,
                 "objects_included": [],
                 "tokens_estimated": 0,
                 "max_tokens": max_tokens,
@@ -761,6 +763,7 @@ class LiveReconciler:
         assembled = CONTEXT_SEPARATOR.join(blocks)
         return {
             "assembled": assembled,
+            "search_mode": effective_mode,
             "objects_included": objects_included,
             "tokens_estimated": estimate_tokens(assembled),
             "max_tokens": max_tokens,

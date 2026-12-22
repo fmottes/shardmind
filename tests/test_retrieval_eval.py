@@ -3,8 +3,11 @@ from __future__ import annotations
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from evals.retrieval_eval import DEFAULT_FIXTURE_PATH, run_retrieval_eval
+from shardmind.embeddings.base import EmbeddingError
+from shardmind.embeddings.hash_provider import HashEmbeddingProvider
 from shardmind.vault.links import extract_wikilinks
 
 
@@ -65,8 +68,23 @@ class RetrievalEvalTest(unittest.TestCase):
         ctx_sem = categories["context_semantic_graph"]
         self.assertEqual(ctx_sem["must_exclude_violations"], 0, ctx_sem)
 
+    def test_reports_lexical_fallback_on_embedding_failure(self) -> None:
+        with (
+            patch.object(
+                HashEmbeddingProvider, "embed_documents", side_effect=EmbeddingError("offline")
+            ),
+            self.assertLogs(level="WARNING"),
+        ):
+            report = run_retrieval_eval(embedding_backend="hash")
+        self.assertTrue(report["degraded"])
+        self.assertEqual(report["embedding_coverage"]["documents"], 0)
+        self.assertGreater(report["effective_modes"]["lexical"], 0)
+        self.assertNotIn("hybrid", report["effective_modes"])
+
     def test_retrieval_eval_runs_with_hash_backend(self) -> None:
         report = run_retrieval_eval(embedding_backend="hash")
+        self.assertFalse(report["degraded"])
+        self.assertGreater(report["effective_modes"]["hybrid"], 0)
         self.assertEqual(
             set(report["categories"].keys()),
             {

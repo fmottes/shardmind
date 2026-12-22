@@ -2,6 +2,7 @@
 
 import http.client
 import os
+import random
 import shutil
 import sqlite3
 import tempfile
@@ -328,3 +329,33 @@ class ReviewTests(unittest.TestCase):
         second, mock = self.fake_http("v2")
         second.vault.sync_index()
         self.assertTrue(mock.called)
+
+    def test_hybrid_pagination(self):
+        r = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        rng = random.Random(50)
+        words = (
+            "green blue red orange gold silver teal pink "
+            "black white brown gray violet purple yellow"
+        ).split()
+        for i in range(60):
+            s = " ".join(rng.choices(words, k=7))
+            with patch("shardmind.vault.service.note_id", return_value=f"note-{i:032x}"):
+                r.vault.create_note("query " + s, title=f"title{i}")
+
+        def page(k, o=0):
+            return [
+                h["note_title"]
+                for h in r.tools.search("query", top_k=k, offset=o)["result"]["results"]
+            ]
+
+        self.assertEqual(page(1) + page(1, 1), page(2))
+
+    def test_edges_between_outer_neighbors(self):
+        def note(stem, text):
+            return self.r.vault.create_note(
+                text, title=stem, relative_path="notes/" + stem + ".md"
+            )[0]
+
+        a, b, c = note("a", "[[b]] [[c]]"), note("b", "[[c]]"), note("c", "Hello")
+        _, edges, _ = self.r.index.get_ego_graph([a.id], max_hops=1)
+        self.assertIn((b.id, c.id), edges)
