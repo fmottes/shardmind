@@ -1,8 +1,8 @@
 # ShardMind
 
 ShardMind is an MCP-first local research memory and citation graph for AI clients. It stores
-notes and paper cards as plain, schema-validated Markdown files on disk and pairs them with a
-rebuildable SQLite index for search, metadata filtering, wikilink traversal, and context assembly.
+typed notes and paper cards alongside ordinary Markdown files. A rebuildable SQLite index
+supports search, metadata filtering, wikilink traversal, and context assembly.
 
 Core capabilities:
 - **Canonical Markdown storage**: typed notes and structured paper cards with YAML frontmatter,
@@ -123,18 +123,20 @@ export SHARDMIND_EMBEDDING_MODEL=qwen3-embedding:0.6b
 | Variable | Default | Description |
 |---|---|---|
 | `SHARDMIND_VAULT_PATH` | `~/Documents/ShardMind` | Canonical Markdown vault directory |
-| `SHARDMIND_SQLITE_PATH` | OS app-state dir | Derived SQLite index file path |
+| `SHARDMIND_SQLITE_PATH` | Per-vault app-state path | Derived SQLite index file path |
 | `SHARDMIND_EMBEDDING_BACKEND` | `none` | `none`, `fastembed`, or `openai-compat` |
 | `SHARDMIND_EMBEDDING_MODEL` | `BAAI/bge-small-en-v1.5` | Model ID (`fastembed` default; required for `openai-compat`) |
 | `SHARDMIND_EMBEDDING_URL` | — | Base URL or `/embeddings` endpoint (`openai-compat`) |
 | `SHARDMIND_EMBEDDING_API_KEY` | — | Optional bearer token (`openai-compat`) |
 | `SHARDMIND_EMBEDDING_IDLE_SECONDS` | `300` | Worker idle shutdown timeout (`0` keeps model in-process) |
+| `SHARDMIND_EMBEDDING_TIMEOUT_SECONDS` | `120` | Positive deadline per FastEmbed worker request, including model loading |
 | `SHARDMIND_MIN_SEMANTIC_SCORE` | per-model | Override cosine similarity cutoff (`-1.0` to `1.0`) |
 
 On startup, `shardmind-mcp` automatically syncs disk changes and backfills missing or stale
-embeddings for the active model—no manual CLI or tool call is required. The first startup after
-enabling embeddings or switching models waits once while vectors are computed; subsequent startups
-are instant and skip loading the model when embeddings are already current. `shardmind_sync_index`
+embeddings for the active model before serving requests. Changing the backend, document prefix,
+endpoint or requested vector dimensions can trigger a new backfill. Startup skips model loading
+when vectors are current. The worker deadline does not cover in-process inference.
+`shardmind_sync_index`
 (or `uv run shardmind sync-index`) remains available for explicit mid-session refreshes.
 `shardmind_search` and `shardmind_get_context` accept an optional `search_mode` parameter:
 `"hybrid"` (default; falls back to lexical), `"lexical"`, or `"semantic"` (returns
@@ -145,7 +147,7 @@ are instant and skip loading the model when embeddings are already current. `sha
 | Tool | Purpose |
 |---|---|
 | `shardmind_create_note` | Create a typed note (optional `destination` or `relative_path`) |
-| `shardmind_append_to_note` | Append text to a note's `Content` section |
+| `shardmind_append_to_note` | Append to a managed note’s `Content` section or an external file’s body |
 | `shardmind_edit_note` | Patch note content, metadata, or incremental tags |
 | `shardmind_create_paper_card` | Create a structured paper card under `library/papers/` |
 | `shardmind_edit_paper_card` | Patch paper-card sections, metadata, or incremental tags |
@@ -162,12 +164,54 @@ are instant and skip loading the model when embeddings are already current. `sha
 
 ## Vault Layout & Interoperability
 
-- The Markdown vault on disk is canonical; the SQLite index is derived and rebuildable.
+- The Markdown vault on disk is canonical. The SQLite index is derived and rebuildable.
 - `notes/**`, `archive/**`, and `library/**` (except `library/papers/**`) hold notes.
 - `library/papers/**` is reserved for paper cards.
 - `assets/**` (attachments) and `system/**` (ShardMind internals) are non-indexable.
-- Internal references use Markdown `[[wikilinks]]` with file stems (not frontmatter titles);
-  object-returning tools include a `wikilink` field for this.
-- Because files are standard Markdown with YAML frontmatter and hierarchical `tag/subtag` tags,
-  you can open the vault directly in [Obsidian](https://obsidian.md) or any Markdown editor.
-  ShardMind tolerates manual edits and skips non-ShardMind files cleanly.
+- Use the returned `wikilink` file stem for Markdown `[[wikilinks]]`.
+- Use real directories and files within the vault. ShardMind rejects symlinks below the vault root.
+
+### Working with existing Markdown
+
+Sync discovers UTF-8 `.md` files recursively in the note folders. Ordinary files appear as
+`type: note` with `ownership: external`. They participate in search, tag filters, wikilinks,
+embeddings and context assembly. Discovery leaves the files unchanged. The title comes from
+YAML, the first top-level heading, or the filename. `sections.content` contains the body after
+any YAML header. Editing this field replaces the body. Appending adds text at the end. Only
+an explicit metadata edit can add a YAML header.
+
+If you configure an OpenAI-compatible endpoint, ShardMind sends text from indexed files,
+including external notes, to that endpoint for embedding during sync. Keep the default
+`none` backend or use local inference for a vault that must remain on your machine.
+
+ShardMind recognizes managed files by their frontmatter type and ID (`note-` or `paper-`
+followed by 32 lowercase hexadecimal characters). Managed writes validate the corresponding
+schema. If a manual change removes the managed note’s `# Content` heading, restore it before
+editing through ShardMind. Ambiguous section or YAML edits can return `INVALID_INPUT` to
+protect unrelated content.
+
+1. Call `shardmind_get_object` with `relative_path` or `id` and read `ownership` and `revision`.
+2. Pass the returned `id` and `expected_revision` equal to that revision when appending, editing,
+   moving or deleting external Markdown. Revision checks are optional for managed objects.
+3. Read again after a change. On `WRITE_CONFLICT`, review the current file and any duplicate
+   IDs before retrying. A successful response with `warnings` means the file change was saved.
+   Follow the repair guidance in the warning. Repeating a saved append will duplicate it.
+
+External IDs initially derive from the relative path. A manual rename can change the ID, and
+a new file at an old path can inherit its ID. Use `shardmind_move_object` to retain identity.
+Keep `system/external-ids/` with your vault backups. It stores identity overrides for tool
+moves and deletes. Cooperating ShardMind processes share a vault lock. Other editors can
+still write between the last revision check and the filesystem operation.
+
+### Index maintenance
+
+Schema v5 binds each index to a resolved vault path. A recognized legacy index is rebuilt
+from Markdown and its vectors are recomputed on the next sync. For an unrecognized database,
+a newer schema, or an index bound to another vault, choose a fresh `SHARDMIND_SQLITE_PATH`.
+Incremental sync compares size and modification time. Run `shardmind_reindex_all` after
+restoring files with preserved timestamps and sizes.
+
+Hybrid search ranks both candidate lists before pagination. Broad queries can take more
+time and memory. Run `uv run python -m evals.retrieval_eval --json` to check document
+embedding coverage, effective modes and the `degraded` flag before comparing retrieval scores.
+Context requests with only explicit seeds skip search and return a null `search_mode`.

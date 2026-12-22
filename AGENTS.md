@@ -20,8 +20,8 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 - The default runtime vault is a user-level `~/Documents/ShardMind` directory, not a repo-local
   one.
 - Treat the vault as a shared, user-owned Markdown workspace (compatible with Obsidian and other
-  Markdown editors), not an exclusively owned application directory—tolerate manual edits and skip
-  non-ShardMind files cleanly.
+  Markdown editors), not an exclusively owned application directory—tolerate manual edits. Index external
+  Markdown in note roots without imposing the managed note schema or rewriting files on discovery.
 
 ## Vault Path Policy
 
@@ -61,8 +61,8 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 
 ## Embeddings & Retrieval Internals
 
-- **Schema v4 (`src/shardmind/index/schema.py`, `vectors.py`):** `embeddings` is keyed by
-  `(document_id, section_name, chunk_index, model_id)` with `dims`, `content_hash`, `chunk_text`,
+- **Schema v5 (`src/shardmind/index/schema.py`, `vectors.py`):** `embeddings` is keyed by
+  `(document_id, section_name, chunk_index, model_id)` with `dims`, `profile`, `content_hash`, `chunk_text`,
   and float32 little-endian `vector BLOB`, indexed on `document_id` and `(model_id, dims, document_id)`.
 - **Chunking:** Per-section with `Title` prepended (`Content` for notes; `Summary`, `Main claims`,
   `Why relevant`, `Limitations`, `Notes`, `User notes` for paper cards; skipping `Citekey`,
@@ -87,7 +87,8 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
 - **Backends & full env vars:** `SHARDMIND_EMBEDDING_BACKEND` (`none`, `fastembed`,
   `openai-compat`, `hash`), `SHARDMIND_EMBEDDING_MODEL`, `SHARDMIND_EMBEDDING_URL`,
   `SHARDMIND_EMBEDDING_API_KEY`, `SHARDMIND_EMBEDDING_CACHE_DIR`,
-  `SHARDMIND_EMBEDDING_IDLE_SECONDS`, `SHARDMIND_EMBEDDING_DIMENSIONS`,
+  `SHARDMIND_EMBEDDING_IDLE_SECONDS`, `SHARDMIND_EMBEDDING_TIMEOUT_SECONDS`,
+  `SHARDMIND_EMBEDDING_DIMENSIONS`,
   `SHARDMIND_EMBEDDING_QUERY_PREFIX`, `SHARDMIND_EMBEDDING_DOCUMENT_PREFIX`, and
   `SHARDMIND_MIN_SEMANTIC_SCORE`.
 - **Scoring & fusion (`search.py`, `service.py`, `live.py`):**
@@ -154,4 +155,7 @@ UV_CACHE_DIR=.uv-cache uv run shardmind invoke shardmind_create_note '{"title":"
   from the MCP client; it does not generate LLM content server-side.
 - `shardmind_edit_note` and `shardmind_edit_paper_card` support incremental `add_tags` and
   `remove_tags` (mutually exclusive with `metadata.tags`).
-- `shardmind_append_to_note` currently appends only to the note `Content` section.
+- `shardmind_append_to_note` appends to managed `Content` or to the external Markdown body.
+- External notes have `external-` IDs and require `expected_revision` from `shardmind_get_object`
+  for mutations. Preserve unrelated YAML and body text. Keep move and delete identity overrides
+  in `system/external-ids/` independent of SQLite.
