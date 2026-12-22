@@ -70,8 +70,11 @@ and live drift reconciliation. Server-side LLM generation remains intentionally 
   and a `Title`-only fallback for empty/unread paper cards.
 - **Incremental diffing & backfill:** Metadata edits and moves preserve existing vectors via
   `content_hash`. Automatic startup migration in `bootstrap.py` calls
-  `index.rebuild(records, embed=False)` to keep MCP startup fast; `sync_index` and `reindex_all`
-  batch-backfill missing/stale vectors directly from SQLite without re-parsing unchanged files.
+  `index.rebuild(records, embed=False)` to keep `build_runtime()` fast for CLI commands and tests;
+  `mcp/main.py` (`run_server`) automatically runs `vault.sync_index()` synchronously before
+  `server.run()` so MCP users get zero-touch disk sync and embedding backfill on launch (no-op when
+  embeddings are already current). `sync_index` and `reindex_all` batch-backfill missing/stale
+  vectors directly from SQLite without re-parsing unchanged files.
 - **FastEmbed worker & prefixes (`src/shardmind/embeddings/`):**
   - `fastembed`'s `OnnxTextEmbedding` does not prepend asymmetric query/document prompts (nor do
     local OpenAI-compatible servers), so `default_model_prefixes()` applies trained defaults for

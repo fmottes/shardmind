@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from pydantic import ConfigDict
@@ -9,6 +11,8 @@ from pydantic import ConfigDict
 from shardmind.bootstrap import build_runtime
 from shardmind.mcp.registry import iter_tool_specs
 from shardmind.mcp.tools import KnowledgeTools
+
+LOGGER = logging.getLogger(__name__)
 
 SERVER_INSTRUCTIONS = (
     "ShardMind is a local-first research memory and citation graph backed by canonical "
@@ -72,6 +76,24 @@ def create_server(tools: KnowledgeTools) -> FastMCP:
 def run_server(tools: KnowledgeTools) -> int:
     server = create_server(tools)
     try:
+        try:
+            summary = tools.vault.sync_index()
+            if any(
+                summary.get(key)
+                for key in ("added", "updated", "removed", "embedded_chunks", "embedding_errors")
+            ):
+                LOGGER.info(
+                    "Startup sync: added=%s updated=%s removed=%s "
+                    "embedded_docs=%s embedded_chunks=%s embedding_errors=%s",
+                    summary.get("added"),
+                    summary.get("updated"),
+                    summary.get("removed"),
+                    summary.get("embedded_documents"),
+                    summary.get("embedded_chunks"),
+                    summary.get("embedding_errors"),
+                )
+        except Exception:
+            LOGGER.exception("Startup index sync failed; continuing with existing index.")
         server.run()
         return 0
     finally:

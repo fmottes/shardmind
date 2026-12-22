@@ -98,7 +98,6 @@ uv sync --extra semantic
 export SHARDMIND_EMBEDDING_BACKEND=fastembed
 # Optional upgrade (defaults to BAAI/bge-small-en-v1.5):
 # export SHARDMIND_EMBEDDING_MODEL=Qwen/Qwen3-Embedding-0.6B-Q
-uv run shardmind sync-index
 ```
 
 FastEmbed loads lazily in an isolated worker process that exits after
@@ -106,7 +105,7 @@ FastEmbed loads lazily in an isolated worker process that exits after
 `shardmind-mcp` sits idle. `BAAI/bge-small-en-v1.5` is the fast, lightweight default, and
 `Qwen/Qwen3-Embedding-0.6B-Q` is the recommended upgrade for scientific, multilingual, code, or
 long notes (32K context). Switching models only requires changing `SHARDMIND_EMBEDDING_MODEL` and
-running `shardmind sync-index`—stored vectors are scoped by model ID.
+restarting `shardmind-mcp`—stored vectors are scoped by model ID.
 
 ### Option B: OpenAI-Compatible HTTP (Ollama / LM Studio / MLX)
 
@@ -117,7 +116,6 @@ example, Ollama running `qwen3-embedding:0.6b` or `embeddinggemma-2`):
 export SHARDMIND_EMBEDDING_BACKEND=openai-compat
 export SHARDMIND_EMBEDDING_URL=http://127.0.0.1:11434/v1
 export SHARDMIND_EMBEDDING_MODEL=qwen3-embedding:0.6b
-uv run shardmind sync-index
 ```
 
 ### Configuration
@@ -133,10 +131,14 @@ uv run shardmind sync-index
 | `SHARDMIND_EMBEDDING_IDLE_SECONDS` | `300` | Worker idle shutdown timeout (`0` keeps model in-process) |
 | `SHARDMIND_MIN_SEMANTIC_SCORE` | per-model | Override cosine similarity cutoff (`-1.0` to `1.0`) |
 
-After enabling embeddings or switching models, run `shardmind_sync_index` (or
-`uv run shardmind sync-index`) to backfill vectors. `shardmind_search` and `shardmind_get_context`
-accept an optional `search_mode` parameter: `"hybrid"` (default; falls back to lexical),
-`"lexical"`, or `"semantic"` (returns `EMBEDDINGS_UNAVAILABLE` if disabled/offline).
+On startup, `shardmind-mcp` automatically syncs disk changes and backfills missing or stale
+embeddings for the active model—no manual CLI or tool call is required. The first startup after
+enabling embeddings or switching models waits once while vectors are computed; subsequent startups
+are instant and skip loading the model when embeddings are already current. `shardmind_sync_index`
+(or `uv run shardmind sync-index`) remains available for explicit mid-session refreshes.
+`shardmind_search` and `shardmind_get_context` accept an optional `search_mode` parameter:
+`"hybrid"` (default; falls back to lexical), `"lexical"`, or `"semantic"` (returns
+`EMBEDDINGS_UNAVAILABLE` if disabled/offline).
 
 ## MCP Tools
 

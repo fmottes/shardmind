@@ -2255,3 +2255,149 @@ class MCPToolsTest(unittest.TestCase):
             [item["id"] for item in ctx["result"]["objects_included"]],
             [seed["result"]["id"]],
         )
+
+    def test_run_server_syncs_and_backfills_embeddings_on_startup(self) -> None:
+        from collections.abc import Sequence
+
+        from shardmind.embeddings import HashEmbeddingProvider
+        from shardmind.index.vectors import has_embeddings_for_model
+        from shardmind.mcp.main import run_server
+        from shardmind.models import Note, NoteProvenance, NoteSections
+        from shardmind.vault.markdown import render_note
+
+        class _TrackingProvider:
+            def __init__(self, *, model_id: str = "startup-v1") -> None:
+                self._inner = HashEmbeddingProvider(dimensions=64, model_id=model_id)
+                self.doc_batches: list[list[str]] = []
+
+            @property
+            def backend_name(self) -> str:
+                return "track"
+
+            @property
+            def model_id(self) -> str:
+                return self._inner.model_id
+
+            @property
+            def dimensions(self) -> int | None:
+                return self._inner.dimensions
+
+            def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+                batch = list(texts)
+                self.doc_batches.append(batch)
+                return self._inner.embed_documents(batch)
+
+            def embed_query(self, text: str) -> list[float]:
+                return self._inner.embed_query(text)
+
+            def close(self) -> None:
+                self._inner.close()
+
+        # Seed one indexed note without embeddings, plus one unindexed note on disk.
+        indexed_note, _ = self.runtime.vault.create_note(
+            title="Indexed Unembedded",
+            content="Needs backfill on MCP startup.",
+        )
+        disk_note = Note(
+            id="note-cccccccccccccccccccccccccccccccc",
+            title="Manual Disk Note",
+            tags=[],
+            provenance=NoteProvenance(created_from="manual"),
+            created_at="2026-03-20T12:00:00Z",
+            updated_at="2026-03-20T12:00:00Z",
+            sections=NoteSections(content="Added on disk before server launch."),
+        )
+        (self.runtime.settings.vault_path / "notes/inbox/disk-startup.md").write_text(
+            render_note(disk_note),
+            encoding="utf-8",
+        )
+
+        provider1 = _TrackingProvider(model_id="startup-v1")
+        with patch("shardmind.bootstrap.create_embedding_provider", return_value=provider1):
+            rt1 = build_runtime()
+        assert rt1.index.connection is not None
+        self.assertFalse(has_embeddings_for_model(rt1.index.connection, "startup-v1"))
+
+        observed: dict[str, bool] = {}
+
+        def fake_run(_server_self: object) -> None:
+            assert rt1.index.connection is not None
+            observed["disk_indexed"] = rt1.index.get_path(disk_note.id) is not None
+            observed["existing_indexed"] = rt1.index.get_path(indexed_note.id) is not None
+            observed["has_vectors"] = has_embeddings_for_model(rt1.index.connection, "startup-v1")
+            observed["embedded_both"] = sum(len(b) for b in provider1.doc_batches) == 2
+
+        with patch("mcp.server.fastmcp.FastMCP.run", new=fake_run):
+            rc1 = run_server(rt1.tools)
+
+        self.assertEqual(rc1, 0)
+        self.assertEqual(
+            observed,
+            {
+                "disk_indexed": True,
+                "existing_indexed": True,
+                "has_vectors": True,
+                "embedded_both": True,
+            },
+        )
+        self.assertIsNone(rt1.index.connection)
+
+        # Second startup with the same model_id must NOT call embed_documents at all.
+        provider2 = _TrackingProvider(model_id="startup-v1")
+        with patch("shardmind.bootstrap.create_embedding_provider", return_value=provider2):
+            rt2 = build_runtime()
+        with patch("mcp.server.fastmcp.FastMCP.run", return_value=None):
+            rc2 = run_server(rt2.tools)
+
+        self.assertEqual(rc2, 0)
+        self.assertEqual(provider2.doc_batches, [])
+        self.assertIsNone(rt2.index.connection)
+
+    def test_run_server_continues_when_embedding_backend_is_offline(self) -> None:
+        from collections.abc import Sequence
+
+        from shardmind.embeddings import EmbeddingError
+        from shardmind.mcp.main import run_server
+
+        class _FailingProvider:
+            @property
+            def backend_name(self) -> str:
+                return "failing"
+
+            @property
+            def model_id(self) -> str:
+                return "fail-v1"
+
+            @property
+            def dimensions(self) -> int | None:
+                return 64
+
+            def embed_documents(self, texts: Sequence[str]) -> list[list[float]]:
+                _ = texts
+                raise EmbeddingError("backend offline")
+
+            def embed_query(self, text: str) -> list[float]:
+                _ = text
+                raise EmbeddingError("backend offline")
+
+            def close(self) -> None:
+                return None
+
+        self.runtime.vault.create_note(title="Offline Startup", content="Still runs.")
+        with patch(
+            "shardmind.bootstrap.create_embedding_provider",
+            return_value=_FailingProvider(),
+        ):
+            rt = build_runtime()
+        ran = False
+
+        def fake_run(_server_self: object) -> None:
+            nonlocal ran
+            ran = True
+
+        with patch("mcp.server.fastmcp.FastMCP.run", new=fake_run):
+            rc = run_server(rt.tools)
+
+        self.assertEqual(rc, 0)
+        self.assertTrue(ran)
+        self.assertIsNone(rt.index.connection)
