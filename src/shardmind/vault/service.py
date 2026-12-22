@@ -770,6 +770,7 @@ class VaultService:
                 changed.append((path, rel, st.st_mtime_ns, st.st_size))
 
         unchanged = len(active)
+        duplicates: set[tuple[str, str]] = set()
         changes = []
         # Prefer existing owners over copies, regardless of their filename order.
         changed.sort(key=lambda entry: entry[1] not in indexed)
@@ -780,14 +781,18 @@ class VaultService:
                 continue
             record, _ = parsed
             key = record.citekey if isinstance(record, PaperCard) else ""
-            if record.id in active or (key and key in citekeys):
+            if record.id in active:
+                duplicates.add((record.id, rel))
+                skipped.append(rel)
+                continue
+            if key and key in citekeys:
                 skipped.append(rel)
                 continue
             active.add(record.id)
             if key:
                 citekeys.add(key)
             changes.append((record, rel, mtime, size))
-        self.index.apply_changes(changes, existing - active)
+        self.index.apply_changes(changes, existing - active, duplicates, papers_only=papers_only)
         added = len(active - existing)
         return {
             "added": added,
@@ -895,6 +900,36 @@ class VaultService:
                 results.append(parsed)
         return results
 
+    def _papers_changed(self) -> bool:
+        """Cheap drift check before using the indexed paper uniqueness constraints.
+
+        In-place edits need a stat even if the directory timestamp hasn't changed.
+        Avoid resolving paths, loading YAML or updating SQLite for clean cards.
+        """
+        assert self.index
+        root = self.vault_path / PAPER_CARD_ROOT
+        self._ensure_within_vault(root, PAPER_CARD_ROOT.as_posix())
+        known = self.index.sync_state(papers_only=True)
+        pending = [(root, PAPER_CARD_ROOT.as_posix())]
+        try:
+            while pending:
+                folder, rel = pending.pop()
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        path = f"{rel}/{entry.name}"
+                        if entry.is_dir(follow_symlinks=False):
+                            pending.append((Path(entry.path), path))
+                        elif entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                            old = known.pop(path, None)
+                            if old is None:
+                                return True
+                            stat = entry.stat(follow_symlinks=False)
+                            if old[1:3] != (stat.st_mtime_ns, stat.st_size):
+                                return True
+        except OSError:
+            return True
+        return bool(known)
+
     def _duplicate_paper_card_id(
         self,
         title: str,
@@ -905,7 +940,8 @@ class VaultService:
     ) -> str | None:
         normalized_title = title_key(title)
         if self.index is not None:
-            self._sync_documents(papers_only=True)
+            if self._papers_changed():
+                self._sync_documents(papers_only=True)
             return self.index.find_duplicate_paper_card(
                 normalized_title=normalized_title, url=url, citekey=citekey, exclude_id=exclude_id
             )
@@ -982,6 +1018,7 @@ class VaultService:
         if previous and previous != relative_path:
             existing = self._safe_parse_object_path(self.vault_path / previous)
             if existing and existing[0].id == record.id:
+                self.index.remember_copy(record.id, relative_path)
                 return False
         try:
             self._reindex_if_available(record, relative_path, mtime_ns=mtime_ns, size=size)
@@ -1217,20 +1254,14 @@ class VaultService:
     ) -> str:
         if record.id.startswith("external-") and expected_revision is None:
             raise InvalidInputError("External Markdown requires expected_revision from get_object.")
-        if not record.id.startswith("external-"):
-            # A copied file can share the managed ID. Do not mutate either
-            # copy until the identity is unambiguous, even after a rebuild.
-            papers = isinstance(record, PaperCard)
-            known = self.index.sync_state(papers_only=papers) if self.index else {}
-            for other in self._paper_card_paths() if papers else self._object_paths():
-                rel = other.relative_to(self.vault_path).as_posix()
-                if rel == path:
-                    continue
-                old = known.get(rel)
-                if old and old[0] != record.id:
-                    st = other.stat()
-                    if old[1:3] == (st.st_mtime_ns, st.st_size):
-                        continue
+        # Discovery tracks copies across processes. Only recheck known conflicts here.
+        if self.index:
+            candidates = [self.vault_path / rel for rel in self.index.duplicate_paths(record.id)]
+        else:
+            candidates = self._object_paths()
+        for other in candidates:
+            rel = other.relative_to(self.vault_path).as_posix()
+            if rel != path:
                 parsed = self._safe_parse_object_path(other)
                 if parsed and parsed[0].id == record.id:
                     raise WriteConflictError(f"Duplicate ID in '{path}' and '{rel}'.")

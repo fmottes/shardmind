@@ -113,6 +113,46 @@ class ReviewTests(unittest.TestCase):
         self.assertIn("# Custom\n\nbody", file.read_text())
         self.assertFalse(self.t.edit_note(note.id, sections={"content": "new"})["ok"])
 
+    def test_managed_mutations_skip_scan_and_recheck_known_copies(self):
+        note, path = self.r.vault.create_note("draft")
+        with patch.object(self.r.vault, "_object_paths", side_effect=AssertionError("scan")):
+            self.assertTrue(self.t.append_to_note(note.id, "next")["ok"])
+            self.assertTrue(self.t.edit_note(note.id, add_tags=["tag"])["ok"])
+        copy = self.v / "notes/copy.md"
+        shutil.copy2(self.v / path, copy)
+        self.t.reindex_all()
+        other = self.runtime()
+        self.assertEqual(other.tools.delete_object(note.id)["error"]["code"], "WRITE_CONFLICT")
+        copy.unlink()
+        self.assertTrue(other.tools.delete_object(note.id)["ok"])
+
+    def test_paper_create_skips_sync_when_current(self):
+        self.r.vault.create_paper_card(title="First")
+        with patch.object(self.r.vault, "_sync_documents", side_effect=AssertionError("full sync")):
+            self.r.vault.create_paper_card(title="Second")
+
+    def test_profiles_can_be_reused_after_switching_back(self):
+        first, _ = self.fake_http("v1")
+        first.vault.create_note("text")
+        second, _ = self.fake_http("v2")
+        self.assertEqual(second.vault.sync_index()["embedded_documents"], 1)
+        self.assertEqual(first.vault.sync_index()["embedded_documents"], 0)
+
+    def test_migrate_v5_preserves_vectors_and_documents(self):
+        r = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        note, _ = r.vault.create_note("profile")
+        conn = r.index.connection
+        with conn:
+            conn.execute("ALTER TABLE embeddings RENAME TO source")
+            conn.execute("""CREATE TABLE embeddings AS SELECT * FROM source""")
+            conn.execute("DROP TABLE source")
+            conn.execute("PRAGMA user_version=5")
+        migrated = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        self.assertIsNotNone(migrated.index.get_path(note.id))
+        self.assertEqual(migrated.vault.sync_index()["embedded_documents"], 0)
+        fields = {row[1] for row in conn.execute("pragma table_info(embeddings)") if row[5]}
+        self.assertIn("profile", fields)
+
     def test_unrelated_database_survives(self):
         db = self.root / "unrelated.db"
         with closing(sqlite3.connect(db)) as con:

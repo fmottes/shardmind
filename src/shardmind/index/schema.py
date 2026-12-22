@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 APPLICATION_ID = 0x53484D44  # SHMD
 _LEGACY_COLUMNS = ("id", "type", "title", "path", "tags", "updated_at")
 _METADATA_COLUMNS = ("normalized_title", "url", "citekey", "status", "year", "mtime_ns", "size")
@@ -19,7 +19,7 @@ def _check_database(connection: sqlite3.Connection, version: int, vault: str | N
         if row and vault and row[0] != vault:
             raise ValueError("This index belongs to another vault. Set SHARDMIND_SQLITE_PATH.")
         return str(row[0]) if row else vault
-    if app_id or version == SCHEMA_VERSION:
+    if app_id or version >= 5:
         raise ValueError("SQLite database is not a ShardMind index.")
     tables = {
         r[0]
@@ -94,6 +94,13 @@ def drop_existing_schema(connection: sqlite3.Connection) -> None:
 CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS shardmind_settings (vault TEXT PRIMARY KEY NOT NULL)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS duplicate_ids (
+        document_id TEXT NOT NULL,
+        path TEXT NOT NULL,
+        PRIMARY KEY (document_id, path)
+    )
     """,
     """
     CREATE TABLE IF NOT EXISTS documents (
@@ -184,7 +191,7 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
         chunk_text TEXT NOT NULL DEFAULT '',
         profile TEXT NOT NULL DEFAULT '',
         vector BLOB NOT NULL,
-        PRIMARY KEY (document_id, section_name, chunk_index, model_id),
+        PRIMARY KEY (document_id, section_name, chunk_index, model_id, profile),
         FOREIGN KEY(document_id) REFERENCES documents(id) ON DELETE CASCADE
     )
     """,
@@ -194,7 +201,7 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     """
     CREATE INDEX IF NOT EXISTS embeddings_model_dims_doc_idx
-    ON embeddings(model_id, dims, document_id)
+    ON embeddings(model_id, dims, profile, document_id)
     """,
     """
     CREATE TABLE IF NOT EXISTS links (
@@ -269,13 +276,27 @@ def initialize_schema(connection: sqlite3.Connection, vault: str | None = None) 
             ).fetchone()
             is not None
         )
-        if current_version < SCHEMA_VERSION:
+        if current_version == 5:
+            # v5 already has profiles. Retain all vectors while extending their key.
+            connection.execute("ALTER TABLE embeddings RENAME TO embeddings_v5")
+            connection.execute("DROP INDEX IF EXISTS embeddings_document_id_idx")
+            connection.execute("DROP INDEX IF EXISTS embeddings_model_dims_doc_idx")
+        elif current_version < SCHEMA_VERSION:
             if documents_exists:
                 row_count = int(connection.execute("SELECT COUNT(*) FROM documents").fetchone()[0])
                 needs_rebuild = row_count > 0
             drop_existing_schema(connection)
         for statement in CREATE_SCHEMA_STATEMENTS:
             connection.execute(statement)
+        if current_version == 5:
+            columns = (
+                "document_id,section_name,chunk_index,model_id,dims,"
+                "content_hash,chunk_text,profile,vector"
+            )
+            connection.execute(
+                f"INSERT INTO embeddings({columns}) SELECT {columns} FROM embeddings_v5"
+            )
+            connection.execute("DROP TABLE embeddings_v5")
         if vault:
             connection.execute("INSERT OR IGNORE INTO shardmind_settings VALUES (?)", (vault,))
         connection.execute(f"PRAGMA application_id = {APPLICATION_ID}")

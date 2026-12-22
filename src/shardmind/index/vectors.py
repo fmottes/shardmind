@@ -138,11 +138,21 @@ def _current_specs(connection: sqlite3.Connection, doc_id: str) -> list[Embeddin
     return build_embedding_chunks(rows[0][0], rows[0][1], [(r[2], r[3]) for r in rows])
 
 
+def chunk_version(connection: sqlite3.Connection, document_id: str) -> int | None:
+    # Each document replacement reinserts all chunks, including Title. AUTOINCREMENT
+    # keeps this token distinct even across a full delete/rebuild on this index.
+    row = connection.execute(
+        "SELECT max(chunk_id) FROM chunks WHERE document_id=?", (document_id,)
+    ).fetchone()
+    return int(row[0]) if row[0] is not None else None
+
+
 def _upsert_embedding_rows(
     connection: sqlite3.Connection,
     provider: EmbeddingProvider,
     items: Sequence[tuple[str, EmbeddingChunkSpec]],
     packed_vectors: Sequence[tuple[int, bytes]],
+    versions: dict[str, int | None],
 ) -> tuple[set[str], int]:
     profile = embedding_profile(provider)
     embedded_doc_ids: set[str] = set()
@@ -151,10 +161,15 @@ def _upsert_embedding_rows(
         # current indexed text and committing vectors that still match.
         if not connection.in_transaction:
             connection.execute("BEGIN IMMEDIATE")
-        live = {doc_id: set(_current_specs(connection, doc_id)) for doc_id in {i[0] for i in items}}
+        current = {
+            doc_id
+            for doc_id in {i[0] for i in items}
+            if versions[doc_id] is not None
+            and chunk_version(connection, doc_id) == versions[doc_id]
+        }
         rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes, str]] = []
         for (doc_id, spec), (dims, blob) in zip(items, packed_vectors, strict=True):
-            if spec not in live[doc_id]:
+            if doc_id not in current:
                 continue
             rows_to_upsert.append(
                 (
@@ -279,13 +294,13 @@ def prune_stale_embeddings(
     valid_keys = {(spec.section_name, spec.chunk_index, spec.content_hash) for spec in specs}
     rows = connection.execute(
         """
-        SELECT section_name, chunk_index, model_id, content_hash
+        SELECT section_name, chunk_index, model_id, content_hash,profile
         FROM embeddings
         WHERE document_id = ?
         """,
         (document_id,),
     ).fetchall()
-    stale_params: list[tuple[str, str, int, str]] = []
+    stale_params: list[tuple[str, str, int, str, str]] = []
     for row in rows:
         key = (str(row["section_name"]), int(row["chunk_index"]), str(row["content_hash"]))
         if key not in valid_keys:
@@ -295,13 +310,15 @@ def prune_stale_embeddings(
                     str(row["section_name"]),
                     int(row["chunk_index"]),
                     str(row["model_id"]),
+                    str(row["profile"]),
                 )
             )
     if stale_params:
         connection.executemany(
             """
             DELETE FROM embeddings
-            WHERE document_id = ? AND section_name = ? AND chunk_index = ? AND model_id = ?
+            WHERE document_id = ? AND section_name = ? AND chunk_index = ?
+              AND model_id = ? AND profile=?
             """,
             stale_params,
         )
@@ -312,6 +329,7 @@ def sync_document_embeddings(
     provider: EmbeddingProvider,
     document_id: str,
     specs: Sequence[EmbeddingChunkSpec],
+    version: int | None,
 ) -> EmbeddingSyncReport:
     """Embed missing or changed chunks for a single document without holding a write lock."""
     report = EmbeddingSyncReport(
@@ -346,6 +364,7 @@ def sync_document_embeddings(
         provider,
         [(document_id, spec) for spec in missing],
         packed_vectors,
+        {document_id: version},
     )
     report.embedded_documents = len(embedded_doc_ids)
     report.embedded_chunks = chunk_count
@@ -368,7 +387,11 @@ def backfill_embeddings(
         embedding_backend=provider.backend_name,
         embedding_model=provider.model_id,
     )
-    doc_rows = connection.execute("SELECT id, type, title FROM documents ORDER BY id").fetchall()
+    doc_rows = connection.execute("""
+        SELECT id, type, title, (SELECT max(chunk_id) FROM chunks WHERE document_id=d.id)
+        FROM documents d ORDER BY id
+    """).fetchall()
+    versions = {str(row[0]): row[3] for row in doc_rows}
     chunks_by_doc: dict[str, list[tuple[str, str]]] = {}
     section_placeholders = ", ".join(["?"] * len(_ALL_SEMANTIC_SECTIONS))
     for row in connection.execute(
@@ -442,6 +465,7 @@ def backfill_embeddings(
             provider,
             batch,
             packed_vectors,
+            versions,
         )
         embedded_doc_ids.update(batch_doc_ids)
         report.embedded_chunks += chunk_count

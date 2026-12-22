@@ -46,6 +46,7 @@ from shardmind.index.vectors import (
     EmbeddingChunkSpec,
     EmbeddingSyncReport,
     build_embedding_chunks,
+    chunk_version,
     embedding_profile,
     has_embeddings_for_model,
     prune_stale_embeddings,
@@ -133,12 +134,16 @@ class IndexService:
                 "DELETE FROM documents WHERE path = ? AND id <> ?", (path, record.id)
             )
             embedding_specs = self._store_change(connection, record, path, mtime_ns, size)
+            version = (
+                chunk_version(connection, record.id) if embed and self.embedding_provider else None
+            )
         if embed and self.embedding_provider is not None:
             return sync_document_embeddings(
                 connection,
                 self.embedding_provider,
                 record.id,
                 embedding_specs,
+                version,
             )
 
         return None
@@ -177,14 +182,42 @@ class IndexService:
             for path, doc_id, mtime, size, key in self._require_connection().execute(query)
         }
 
-    def apply_changes(
-        self, changes: Sequence[tuple[ObjectRecord, str, int, int]], removed: set[str]
-    ) -> None:
-        """Release old claims before assigning new ones, including cyclic swaps."""
-        if not changes and not removed:
-            return
+    def duplicate_paths(self, document_id: str) -> list[str]:
+        return [
+            row[0]
+            for row in self._require_connection().execute(
+                "SELECT path FROM duplicate_ids WHERE document_id=?", (document_id,)
+            )
+        ]
+
+    def remember_copy(self, document_id: str, path: str) -> None:
         connection = self._require_connection()
         with connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO duplicate_ids VALUES (?,?)", (document_id, path)
+            )
+
+    def apply_changes(
+        self,
+        changes: Sequence[tuple[ObjectRecord, str, int, int]],
+        removed: set[str],
+        duplicates: set[tuple[str, str]],
+        *,
+        papers_only: bool = False,
+    ) -> None:
+        """Release old claims before assigning new ones, including cyclic swaps."""
+        connection = self._require_connection()
+        sql = "SELECT document_id,path FROM duplicate_ids"
+        if papers_only:
+            sql += " WHERE document_id GLOB 'paper-*'"
+        prior = {(row[0], row[1]) for row in connection.execute(sql)}
+        if not changes and not removed and prior == duplicates:
+            return
+        with connection:
+            connection.executemany(
+                "DELETE FROM duplicate_ids WHERE document_id=? AND path=?", prior - duplicates
+            )
+            connection.executemany("INSERT INTO duplicate_ids VALUES (?,?)", duplicates - prior)
             connection.executemany("DELETE FROM documents WHERE id=?", [(i,) for i in removed])
             # Temporary paths cannot overlap any valid object root. UPDATE preserves
             # vector rows on moves, unlike deleting and reinserting each document.
@@ -207,6 +240,7 @@ class IndexService:
         skipped_duplicate_paths: list[str] = []
         with connection:
             connection.execute("DELETE FROM documents")
+            connection.execute("DELETE FROM duplicate_ids")
             for item in records:
                 if len(item) == 2:
                     record, path = item
@@ -215,6 +249,9 @@ class IndexService:
                 else:
                     record, path, mtime_ns, size = item
                 if record.id in seen_ids:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO duplicate_ids VALUES (?,?)", (record.id, path)
+                    )
                     skipped_duplicate_paths.append(path)
                     continue
                 if isinstance(record, PaperCard) and record.citekey:
