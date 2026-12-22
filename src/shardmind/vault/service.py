@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 from collections.abc import Callable
@@ -11,10 +12,13 @@ from pathlib import Path, PurePosixPath
 from tempfile import NamedTemporaryFile
 from typing import cast
 
+from filelock import FileLock
+
 from shardmind.errors import (
     DuplicateObjectError,
     InvalidInputError,
     NotFoundError,
+    WriteConflictError,
     WriteFailedError,
 )
 from shardmind.index.service import IndexService
@@ -38,6 +42,7 @@ from shardmind.vault.markdown import (
     render_note,
     render_paper_card,
 )
+from shardmind.vault.writes import after_commit, revision, serialized, warn
 
 DESTINATIONS = {"inbox", "scratch", "daily"}
 NOTE_OBJECT_ROOTS = {"archive", "library", "notes"}
@@ -75,7 +80,11 @@ class VaultService:
         self.default_note_destination = candidate
         bootstrap_vault(vault_path)
         self._resolved_vault_path = self.vault_path.resolve()
+        lock_path = vault_path / "system" / "vault.lock"
+        self._ensure_within_vault(lock_path, "system/vault.lock")
+        self.write_lock = FileLock(str(lock_path), timeout=15)
 
+    @serialized
     def create_note(
         self,
         content: str,
@@ -110,10 +119,11 @@ class VaultService:
             relative_path=relative_path,
         )
         self._write_new_object(target_relative_path, render_note(note))
-        self._reindex_if_available(note, target_relative_path)
+        self._index_after_write(note, target_relative_path)
         self.log_write("shardmind.create_note", note.id, "create", True, target_relative_path)
         return note, target_relative_path
 
+    @serialized
     def create_paper_card(
         self,
         *,
@@ -183,7 +193,7 @@ class VaultService:
             relative_path=relative_path,
         )
         self._write_new_object(target_relative_path, render_paper_card(paper_card))
-        self._reindex_if_available(paper_card, target_relative_path)
+        self._index_after_write(paper_card, target_relative_path)
         self.log_write(
             "shardmind.create_paper_card",
             paper_card.id,
@@ -193,15 +203,18 @@ class VaultService:
         )
         return paper_card, target_relative_path
 
+    @serialized
     def append_to_note(
         self,
         note_id_value: str,
         content: str,
         section: str | None = None,
+        expected_revision: str | None = None,
     ) -> tuple[Note, str]:
         if section not in (None, "", "content", "Content"):
             raise InvalidInputError("Appending currently supports only the Content section.")
         note, relative_path = self.read_note(note_id_value)
+        source_text = self.source_text(note, relative_path, expected_revision)
         appended = content.strip()
         if not appended:
             raise InvalidInputError("Append content must not be empty.")
@@ -209,11 +222,12 @@ class VaultService:
         note.sections.content = f"{existing}\n\n{appended}".strip()
         note.updated_at = self._timestamp(self._now())
         self.schema_store.validate_note(note)
-        self._write_object(relative_path, render_note(note))
-        self._reindex_if_available(note, relative_path)
+        self._write_object(relative_path, render_note(note), original=source_text)
+        self._index_after_write(note, relative_path)
         self.log_write("shardmind.append_to_note", note.id, "append", True, relative_path)
         return note, relative_path
 
+    @serialized
     def update_note_with_report(
         self,
         note_id_value: str,
@@ -223,12 +237,14 @@ class VaultService:
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
         mode: str = "refresh",
+        expected_revision: str | None = None,
     ) -> tuple[Note, str, bool, list[str], list[str]]:
         if mode not in EDIT_MODES:
             raise InvalidInputError("mode must be one of: fill-empty, refresh.")
         if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
             raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
         note, relative_path = self.read_note(note_id_value)
+        source_text = self.source_text(note, relative_path, expected_revision)
         changed = False
         updated_fields: list[str] = []
         skipped_fields: list[str] = []
@@ -274,8 +290,8 @@ class VaultService:
         if changed:
             note.updated_at = self._timestamp(self._now())
             self.schema_store.validate_note(note)
-            self._write_object(relative_path, render_note(note))
-            self._reindex_if_available(note, relative_path)
+            self._write_object(relative_path, render_note(note), original=source_text)
+            self._index_after_write(note, relative_path)
             self.log_write(
                 "shardmind.edit_note",
                 note.id,
@@ -305,6 +321,7 @@ class VaultService:
         )
         return note, relative_path
 
+    @serialized
     def update_paper_card_with_report(
         self,
         paper_card_id_value: str,
@@ -314,12 +331,14 @@ class VaultService:
         add_tags: list[str] | None = None,
         remove_tags: list[str] | None = None,
         mode: str = "fill-empty",
+        expected_revision: str | None = None,
     ) -> tuple[PaperCard, str, bool, list[str], list[str]]:
         if mode not in EDIT_MODES:
             raise InvalidInputError("mode must be one of: fill-empty, refresh.")
         if metadata and "tags" in metadata and (add_tags is not None or remove_tags is not None):
             raise InvalidInputError("Cannot combine metadata.tags with add_tags or remove_tags.")
         paper_card, relative_path = self.read_paper_card(paper_card_id_value)
+        source_text = self.source_text(paper_card, relative_path, expected_revision)
         changed = False
         identity_changed = False
         updated_fields: list[str] = []
@@ -379,8 +398,8 @@ class VaultService:
                     raise DuplicateObjectError(
                         "A paper card with matching title, URL, or citekey already exists."
                     )
-            self._write_object(relative_path, render_paper_card(paper_card))
-            self._reindex_if_available(paper_card, relative_path)
+            self._write_object(relative_path, render_paper_card(paper_card), original=source_text)
+            self._index_after_write(paper_card, relative_path)
             self.log_write(
                 "shardmind.edit_paper_card",
                 paper_card.id,
@@ -455,24 +474,32 @@ class VaultService:
             return record, relative_path
         raise NotFoundError(f"No object found for id '{paper_card_id_value}'.")
 
-    def delete_object(self, object_id: str) -> tuple[ObjectRecord, str]:
+    @serialized
+    def delete_object(
+        self, object_id: str, *, expected_revision: str | None = None
+    ) -> tuple[ObjectRecord, str]:
         record, relative_path = self.read_object(object_id)
+        source_text = self.source_text(record, relative_path, expected_revision)
         target = self.vault_path / relative_path
         self._ensure_within_vault(target, relative_path)
+        self._verify_source(target, source_text)
         try:
             target.unlink()
-        except FileNotFoundError:
-            pass
         except OSError as exc:
             raise WriteFailedError(f"Could not delete object at '{relative_path}'.") from exc
         self._prune_empty_parent_dirs(target.parent, stop_dir=self._prune_stop_dir(relative_path))
         if self.index is not None:
-            self.index.remove_object(record.id)
+            with after_commit(relative_path):
+                self.index.remove_object(record.id)
         self.log_write("shardmind.delete_object", record.id, "delete", True, relative_path)
         return record, relative_path
 
-    def move_object(self, object_id: str, new_relative_path: str) -> tuple[ObjectRecord, str]:
+    @serialized
+    def move_object(
+        self, object_id: str, new_relative_path: str, *, expected_revision: str | None = None
+    ) -> tuple[ObjectRecord, str]:
         record, current_relative_path = self.read_object(object_id)
+        source_text = self.source_text(record, current_relative_path, expected_revision)
         target_relative_path = self._validate_relative_path(
             new_relative_path,
             expected_type=record.type,
@@ -487,7 +514,24 @@ class VaultService:
             raise DuplicateObjectError(f"An object already exists at '{target_relative_path}'.")
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
-            source.replace(target)
+            self._verify_source(source, source_text)
+            if target.exists() and source.samefile(target):
+                if target.name.casefold() != source.name.casefold() or not target.parent.samefile(
+                    source.parent
+                ):
+                    raise DuplicateObjectError("Destination is a hard link to the source.")
+                source.rename(target)
+            else:
+                os.link(source, target)
+                try:
+                    source.unlink()
+                except OSError:
+                    target.unlink()
+                    raise
+        except FileExistsError as exc:
+            raise DuplicateObjectError(
+                f"An object already exists at '{target_relative_path}'."
+            ) from exc
         except OSError as exc:
             raise WriteFailedError(
                 f"Could not move object from '{current_relative_path}' to '{target_relative_path}'."
@@ -496,7 +540,7 @@ class VaultService:
             source.parent,
             stop_dir=self._prune_stop_dir(current_relative_path),
         )
-        self._reindex_if_available(record, target_relative_path)
+        self._index_after_write(record, target_relative_path)
         self.log_write("shardmind.move_object", record.id, "move", True, target_relative_path)
         return record, target_relative_path
 
@@ -507,7 +551,7 @@ class VaultService:
             if parsed is None:
                 continue
             record, rel_path = parsed
-            id_map[record.id] = (record, rel_path)
+            id_map.setdefault(record.id, (record, rel_path))
         return id_map
 
     def reconcile_index_entry_fast(
@@ -521,7 +565,11 @@ class VaultService:
         scan_cache_loader: Callable[[], dict[str, tuple[ObjectRecord, str]]] | None = None,
     ) -> tuple[str, tuple[ObjectRecord, str] | None]:
         target = self.vault_path / relative_path
-        within_vault = target.resolve().is_relative_to(self._resolved_vault_path)
+        resolved = target.resolve()
+        within_vault = (
+            resolved.is_relative_to(self._resolved_vault_path)
+            and resolved == self._resolved_vault_path / relative_path
+        )
         if within_vault:
             try:
                 st = target.stat()
@@ -764,6 +812,8 @@ class VaultService:
             "path": path,
         }
         try:
+            if log_path.resolve() != self._resolved_vault_path / "system/logs/operations.log":
+                return
             with log_path.open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(event, sort_keys=True) + "\n")
         except OSError:
@@ -808,8 +858,13 @@ class VaultService:
 
     def _ensure_within_vault(self, target: Path, relative_path: str) -> None:
         resolved = target.resolve()
-        if not resolved.is_relative_to(self._resolved_vault_path):
-            raise InvalidInputError(f"Path '{relative_path}' resolves outside the vault.")
+        if (
+            not resolved.is_relative_to(self._resolved_vault_path)
+            or resolved != self._resolved_vault_path / relative_path
+        ):
+            raise InvalidInputError(
+                f"Path '{relative_path}' is a symlink or resolves outside the vault."
+            )
 
     def _stat_relative_path(self, relative_path: str) -> tuple[int, int]:
         target = self.vault_path / relative_path
@@ -894,6 +949,10 @@ class VaultService:
             return None
         return record, path.relative_to(self.vault_path).as_posix()
 
+    def _index_after_write(self, record: ObjectRecord, path: str) -> None:
+        with after_commit(path):
+            self._reindex_if_available(record, path)
+
     def _reindex_if_available(
         self,
         record: ObjectRecord,
@@ -906,7 +965,9 @@ class VaultService:
             return
         if mtime_ns is None or size is None:
             mtime_ns, size = self._stat_relative_path(relative_path)
-        self.index.reindex_object(record, relative_path, mtime_ns=mtime_ns, size=size)
+        report = self.index.reindex_object(record, relative_path, mtime_ns=mtime_ns, size=size)
+        if report and report.embedding_errors:
+            warn("Embeddings unavailable. Run shardmind_sync_index when the backend recovers.")
 
     def _try_reindex_if_available(
         self,
@@ -918,6 +979,11 @@ class VaultService:
     ) -> bool:
         if self.index is None:
             return True
+        previous = self.index.get_path(record.id)
+        if previous and previous != relative_path:
+            existing = self._safe_parse_object_path(self.vault_path / previous)
+            if existing and existing[0].id == record.id:
+                return False
         try:
             self._reindex_if_available(record, relative_path, mtime_ns=mtime_ns, size=size)
         except sqlite3.IntegrityError:
@@ -1054,12 +1120,14 @@ class VaultService:
         return self._classify_relative_path(relative_path)
 
     def _parse_object_path(self, path: Path) -> ObjectRecord:
-        if not path.resolve().is_relative_to(self._resolved_vault_path):
-            raise ValueError(f"Path '{path}' resolves outside the vault.")
+        if path.resolve() != self._resolved_vault_path / path.relative_to(self.vault_path):
+            raise ValueError(f"Path '{path}' is a symlink or resolves outside the vault.")
+        return self._parse_text(path, path.read_bytes().decode("utf-8"))
+
+    def _parse_text(self, path: Path, payload: str) -> ObjectRecord:
         expected_type = self._expected_object_type(path)
         if expected_type is None:
             raise ValueError(f"Path '{path}' is outside the indexable vault roots.")
-        payload = path.read_text(encoding="utf-8")
         record: ObjectRecord
         if expected_type == "paper-card":
             record = parse_paper_card(payload)
@@ -1101,27 +1169,65 @@ class VaultService:
                 break
             current = current.parent
 
-    def _write_object(self, relative_path: str, payload: str) -> None:
+    def source_text(
+        self, record: ObjectRecord, path: str, expected_revision: str | None = None
+    ) -> str:
+        target = self.vault_path / path
+        self._ensure_within_vault(target, path)
+        try:
+            text = target.read_bytes().decode("utf-8")
+            if self._parse_text(target, text) != record or (
+                expected_revision is not None and revision(text) != expected_revision
+            ):
+                raise WriteConflictError("File changed. Read the object again before editing.")
+        except (OSError, ValueError) as exc:
+            raise WriteConflictError("File no longer readable at the expected path.") from exc
+        return text
+
+    def _verify_source(self, target: Path, original: str) -> None:
+        self._ensure_within_vault(target, target.relative_to(self.vault_path).as_posix())
+        try:
+            if target.read_bytes() == original.encode("utf-8"):
+                return
+        except OSError:
+            pass
+        raise WriteConflictError("File changed during the operation. Read it again.")
+
+    def _write_object(
+        self, relative_path: str, payload: str, *, original: str | None = None, create: bool = False
+    ) -> None:
         target = self.vault_path / relative_path
         self._ensure_within_vault(target, relative_path)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp_path: Path | None = None
         try:
-            with NamedTemporaryFile("w", encoding="utf-8", dir=target.parent, delete=False) as tmp:
+            with NamedTemporaryFile(
+                "w", encoding="utf-8", newline="", dir=target.parent, delete=False
+            ) as tmp:
                 tmp_path = Path(tmp.name)
                 tmp.write(payload)
-            tmp_path.replace(target)
+            self._ensure_within_vault(target, relative_path)
+            if create:
+                os.link(tmp_path, target)
+            else:
+                if original is not None:
+                    tmp_path.chmod(target.stat().st_mode & 0o777)
+                    self._verify_source(target, original)
+                tmp_path.replace(target)
+        except FileExistsError as exc:
+            raise DuplicateObjectError(f"An object already exists at '{relative_path}'.") from exc
         except OSError as exc:
+            raise WriteFailedError(f"Could not write object to '{relative_path}'.") from exc
+        finally:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
-            raise WriteFailedError(f"Could not write object to '{relative_path}'.") from exc
 
     def _write_new_object(self, relative_path: str, payload: str) -> None:
         target = self.vault_path / relative_path
         self._ensure_within_vault(target, relative_path)
         if target.exists():
             raise DuplicateObjectError(f"An object already exists at '{relative_path}'.")
-        self._write_object(relative_path, payload)
+        self._write_object(relative_path, payload, create=True)
 
     def _timestamp(self, value: datetime) -> str:
         return value.isoformat().replace("+00:00", "Z")

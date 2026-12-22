@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import math
 import urllib.error
@@ -126,7 +127,7 @@ class OpenAICompatEmbeddingProvider:
             raise EmbeddingError(f"Embedding HTTP request failed with status {exc.code}.") from exc
         except urllib.error.URLError as exc:
             raise EmbeddingError(f"Embedding request failed: {exc.reason}.") from exc
-        except (TimeoutError, OSError) as exc:
+        except (http.client.HTTPException, OSError) as exc:
             raise EmbeddingError(f"Embedding request failed: {type(exc).__name__}.") from exc
 
         try:

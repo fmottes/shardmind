@@ -17,6 +17,11 @@ from shardmind.models import (
     titled_fields,
 )
 from shardmind.vault.service import VaultService
+from shardmind.vault.writes import collect_warnings, revision
+
+Revision = Annotated[
+    str | None, Field(description="Revision from get_object. Reject changes since that read.")
+]
 
 WIKILINK_GUIDANCE = (
     "When another vault file is relevant or mentioned, reference it inline with a Markdown "
@@ -398,6 +403,7 @@ class KnowledgeTools:
                 description="Optional section selector (currently supports only Content/content)."
             ),
         ] = None,
+        expected_revision: Revision = None,
     ) -> dict[str, object]:
         """Append content to the canonical Content section of an existing note."""
 
@@ -408,6 +414,7 @@ class KnowledgeTools:
                 note_id_value=id,
                 content=content,
                 section=section,
+                expected_revision=expected_revision,
             )
             return {
                 "ok": True,
@@ -457,6 +464,7 @@ class KnowledgeTools:
             Literal["fill-empty", "refresh"] | None,
             Field(description=f"{EDIT_MODE_GUIDANCE} Defaults to refresh."),
         ] = None,
+        expected_revision: Revision = None,
     ) -> dict[str, object]:
         """Edit supported sections, metadata, and tags on an existing note."""
 
@@ -477,6 +485,7 @@ class KnowledgeTools:
                     add_tags=add_tags,
                     remove_tags=remove_tags,
                     mode=next_mode,
+                    expected_revision=expected_revision,
                 )
             )
             return {
@@ -531,6 +540,7 @@ class KnowledgeTools:
             Literal["fill-empty", "refresh"] | None,
             Field(description=f"{EDIT_MODE_GUIDANCE} Defaults to fill-empty."),
         ] = None,
+        expected_revision: Revision = None,
     ) -> dict[str, object]:
         """Edit canonical sections, metadata, and tags on an existing paper card."""
 
@@ -551,6 +561,7 @@ class KnowledgeTools:
                     add_tags=add_tags,
                     remove_tags=remove_tags,
                     mode=next_mode,
+                    expected_revision=expected_revision,
                 )
             )
             return {
@@ -597,7 +608,9 @@ class KnowledgeTools:
                 assert relative_path is not None
                 self._require_non_empty_string(relative_path, "relative_path")
                 record, path = self.vault.read_object_by_path(relative_path)
-            return {"ok": True, "result": record.to_document(path)}
+            result = record.to_document(path)
+            result["revision"] = revision(self.vault.source_text(record, path))
+            return {"ok": True, "result": result}
 
         return self._execute_tool("shardmind.get_object", run)
 
@@ -828,6 +841,7 @@ class KnowledgeTools:
                 )
             ),
         ],
+        expected_revision: Revision = None,
     ) -> dict[str, object]:
         """Move an existing object to a new allowed path without changing its id.
 
@@ -837,7 +851,9 @@ class KnowledgeTools:
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")
             self._require_non_empty_string(relative_path, "relative_path")
-            record, path = self.vault.move_object(id, relative_path)
+            record, path = self.vault.move_object(
+                id, relative_path, expected_revision=expected_revision
+            )
             return {
                 "ok": True,
                 "result": {
@@ -860,12 +876,13 @@ class KnowledgeTools:
     def delete_object(
         self,
         id: Annotated[str, Field(description=OBJECT_ID_GUIDANCE)],  # noqa: A002
+        expected_revision: Revision = None,
     ) -> dict[str, object]:
         """Delete an existing object by id and remove it from the derived index."""
 
         def run() -> dict[str, object]:
             self._require_non_empty_string(id, "id")
-            record, path = self.vault.delete_object(id)
+            record, path = self.vault.delete_object(id, expected_revision=expected_revision)
             return {
                 "ok": True,
                 "result": {
@@ -1139,7 +1156,11 @@ class KnowledgeTools:
         operation: Callable[[], dict[str, object]],
     ) -> dict[str, object]:
         try:
-            return operation()
+            with collect_warnings() as warnings:
+                response = operation()
+                if warnings:
+                    response["warnings"] = warnings
+                return response
         except ShardMindError as exc:
             return exc.to_response()
         except Exception:

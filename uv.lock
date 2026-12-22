@@ -1796,8 +1796,10 @@ name = "shardmind"
 version = "0.3.1"
 source = { editable = "." }
 dependencies = [
+    { name = "filelock" },
     { name = "jsonschema" },
     { name = "mcp" },
+    { name = "pyyaml" },
 ]
 
 [package.optional-dependencies]
@@ -1814,10 +1816,12 @@ semantic = [
 [package.metadata]
 requires-dist = [
     { name = "fastembed", marker = "extra == 'semantic'" },
+    { name = "filelock", specifier = ">=4.7.0" },
     { name = "jsonschema" },
     { name = "mcp", specifier = ">=1.26,<1.27" },
     { name = "mypy", marker = "extra == 'dev'" },
     { name = "numpy", marker = "extra == 'semantic'" },
+    { name = "pyyaml", specifier = ">=6.0.5" },
     { name = "ruff", marker = "extra == 'dev'" },
 ]
 provides-extras = ["dev", "semantic"]

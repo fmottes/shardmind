@@ -20,4 +20,7 @@ VAULT_DIRS = (
 
 def bootstrap_vault(vault_path: Path) -> None:
     for relative in VAULT_DIRS:
-        (vault_path / relative).mkdir(parents=True, exist_ok=True)
+        path = vault_path / relative
+        if path.resolve() != vault_path.resolve() / relative:
+            raise ValueError(f"Vault directory '{relative}' must not be a symlink.")
+        path.mkdir(parents=True, exist_ok=True)

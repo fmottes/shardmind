@@ -9,7 +9,12 @@ license = { text = "Apache-2.0" }
 authors = [{ name = "Francesco" }]
 # FastMCP strict input schemas currently rely on private registration internals;
 # upgrade the tested MCP minor line intentionally.
-dependencies = ["jsonschema", "mcp>=1.26,<1.27"]
+dependencies = [
+    "filelock>=4.7.0",
+    "jsonschema",
+    "mcp>=1.26,<1.27",
+    "pyyaml>=6.0.5",
+]
 
 [project.optional-dependencies]
 dev = ["mypy", "ruff"]

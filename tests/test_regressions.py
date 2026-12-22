@@ -1,16 +1,20 @@
 """Regression scenarios using disposable vaults and SQLite indexes."""
 
+import http.client
 import os
 import shutil
 import sqlite3
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
 from shardmind.index.service import IndexService
+from shardmind.vault.service import VaultService
 
 
 class ReviewTests(unittest.TestCase):
@@ -92,3 +96,76 @@ class ReviewTests(unittest.TestCase):
             IndexService(db)
         with closing(sqlite3.connect(db)) as con:
             self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], 500)
+
+    def test_duplicate_path_read_does_not_redirect_id(self):
+        n, path = self.r.vault.create_note("original", relative_path="notes/a.md")
+        copy = "notes/z.md"
+        (self.v / copy).write_text((self.v / path).read_text().replace("original", "second"))
+        self.t.sync_index()
+        self.t.get_object(relative_path=copy)
+        self.t.sync_index()
+        self.t.append_to_note(n.id, "appended")
+        self.assertNotIn("appended", (self.v / copy).read_text())
+
+    def test_simultaneous_appends(self):
+        n, path = self.r.vault.create_note("start")
+        barrier = threading.Barrier(2)
+        read = VaultService.read_note
+
+        def paused(vault, *args, **kwargs):
+            snapshot = read(vault, *args, **kwargs)
+            try:
+                barrier.wait(timeout=0.25)
+            except threading.BrokenBarrierError:
+                pass  # A future vault lock could serialize the reads.
+            return snapshot
+
+        def append(value):
+            with closing(build_runtime()) as r:
+                return r.tools.append_to_note(n.id, value)["ok"]
+
+        labels = ["first change", "second change"]
+        with (
+            patch.object(VaultService, "read_note", paused),
+            ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            accepted = list(pool.map(append, labels))
+        self.assertTrue(any(accepted))
+        for label, ok in zip(labels, accepted, strict=True):
+            if ok:
+                self.assertIn(label, (self.v / path).read_text())
+
+    def test_reserved_directory_alias(self):
+        (self.v / "notes/link").symlink_to(self.v / "system", target_is_directory=True)
+        self.t.create_note("example", relative_path="notes/link/example.md")
+        self.assertFalse((self.v / "system/example.md").exists())
+
+    def test_truncated_http_response_after_append(self):
+        r, mock = self.fake_http()
+        n, path = r.vault.create_note("start", title="n")
+        mock.return_value.__enter__.return_value.read.side_effect = http.client.IncompleteRead(
+            b'{"data":'
+        )
+        res = r.tools.append_to_note(n.id, "extra")
+        self.assertIn("extra", (self.v / path).read_text())
+        self.assertTrue(res["ok"], res)
+
+    def test_stale_revision_rejected_before_mutation(self):
+        note, path = self.r.vault.create_note("before")
+        revision = self.t.get_object(note.id)["result"]["revision"]
+        self.t.append_to_note(note.id, "elsewhere")
+        for result in [
+            self.t.edit_note(note.id, sections={"content": "after"}, expected_revision=revision),
+            self.t.move_object(note.id, "archive/file.md", expected_revision=revision),
+            self.t.delete_object(note.id, expected_revision=revision),
+        ]:
+            self.assertEqual(result["error"]["code"], "WRITE_CONFLICT")
+        self.assertIn("elsewhere", (self.v / path).read_text())
+
+    def test_saved_file_survives_index_failure(self):
+        with patch.object(self.r.index, "reindex_object", side_effect=sqlite3.OperationalError()):
+            result = self.t.invoke("shardmind_create_note", {"content": "committed"})
+        self.assertTrue(result["ok"])
+        self.assertIn("shardmind_sync_index", result["warnings"][0])
+        self.assertIn("committed", (self.v / result["result"]["path"]).read_text())
+        self.assertEqual(self.t.sync_index()["result"]["added"], 1)

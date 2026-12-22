@@ -125,7 +125,7 @@ class IndexService:
         mtime_ns: int = 0,
         size: int = 0,
         embed: bool = True,
-    ) -> None:
+    ) -> EmbeddingSyncReport | None:
         tags = list(record.tags)
         chunks = self._chunks_for_object(record)
         links = links_for_object(record)
@@ -147,12 +147,14 @@ class IndexService:
                 embedding_specs=embedding_specs,
             )
         if embed and self.embedding_provider is not None:
-            sync_document_embeddings(
+            return sync_document_embeddings(
                 connection,
                 self.embedding_provider,
                 record.id,
                 embedding_specs,
             )
+
+        return None
 
     def rebuild(
         self,

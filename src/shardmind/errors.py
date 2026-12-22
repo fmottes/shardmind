@@ -50,3 +50,8 @@ class EmbeddingsUnavailableError(ShardMindError):
 class InternalError(ShardMindError):
     def __init__(self, message: str = "Unexpected server error."):
         super().__init__("INTERNAL_ERROR", message)
+
+
+class WriteConflictError(ShardMindError):
+    def __init__(self, message: str):
+        super().__init__("WRITE_CONFLICT", message)
