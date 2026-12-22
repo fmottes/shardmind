@@ -687,6 +687,57 @@ class IncrementalEmbeddingsAndSearchTest(unittest.TestCase):
             "library/papers/replacement.md",
         )
 
+    def test_sync_index_in_place_overwrite_citekey_reuse_and_duplicate_id_cleanup(self) -> None:
+        from shardmind.models import Note, NoteProvenance, NoteSections, PaperCard
+        from shardmind.vault.markdown import render_note, render_paper_card
+
+        vault_root = self.runtime.settings.vault_path
+        # Case A: overwrite a paper card in place with a new ID reusing the same citekey.
+        old_card, old_card_path = self.runtime.vault.create_paper_card(
+            title="Old Card",
+            citekey="inplace2026key",
+            relative_path="library/papers/inplace.md",
+        )
+        new_card = PaperCard(
+            id="paper-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            title="New Replacement Card",
+            citekey="inplace2026key",
+            created_at="2026-03-19T12:00:00Z",
+            updated_at="2026-03-19T12:00:00Z",
+        )
+        (vault_root / old_card_path).write_text(render_paper_card(new_card), encoding="utf-8")
+
+        # Case B: overwrite note_a in place with a duplicate copy of already-indexed note_b.
+        note_a, path_a = self.runtime.vault.create_note(
+            title="Note A",
+            content="Original note A body.",
+            relative_path="notes/inbox/a.md",
+        )
+        note_b, path_b = self.runtime.vault.create_note(
+            title="Note B",
+            content="Original note B body.",
+            relative_path="notes/inbox/b.md",
+        )
+        dup_copy = Note(
+            id=note_b.id,
+            title=note_b.title,
+            tags=list(note_b.tags),
+            provenance=NoteProvenance(created_from="manual"),
+            created_at=note_b.created_at,
+            updated_at=note_b.updated_at,
+            sections=NoteSections(content="Duplicate copy of note B with longer body."),
+        )
+        (vault_root / path_a).write_text(render_note(dup_copy), encoding="utf-8")
+
+        report = self.runtime.vault.sync_index()
+        self.assertEqual(report["added"], 1)
+        self.assertEqual(report["removed"], 2)
+        self.assertIn(path_a, report["skipped_paths"])
+        self.assertIsNone(self.runtime.index.get_path(old_card.id))
+        self.assertEqual(self.runtime.index.get_path(new_card.id), old_card_path)
+        self.assertIsNone(self.runtime.index.get_path(note_a.id))
+        self.assertEqual(self.runtime.index.get_path(note_b.id), path_b)
+
 
 if __name__ == "__main__":
     unittest.main()

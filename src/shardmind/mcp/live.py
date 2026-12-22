@@ -823,7 +823,10 @@ class LiveReconciler:
                 if status_tag == "deleted":
                     continue
                 if status_tag == "fresh":
-                    fresh = self.vault.read_verified_path(doc_path)
+                    try:
+                        fresh = self.vault.read_verified_path(doc_path)
+                    except ShardMindError:
+                        fresh = None
                     if fresh is not None and fresh[0].id == doc_id:
                         record, path = fresh
                     else:

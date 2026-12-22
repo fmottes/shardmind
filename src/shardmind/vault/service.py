@@ -686,28 +686,22 @@ class VaultService:
         candidate_reappearing_ids = {
             record.id for _, _, _, record in parsed_changed if record is not None
         }
-        # Remove truly deleted IDs first so freed citekeys are available to newly added cards,
-        # while deferring IDs that reappear at a new path so embeddings are preserved on move.
-        for doc_id in vanished_ids:
+        stale_candidate_ids: set[str] = set(vanished_ids)
+        for rel_path, _, _, record in parsed_changed:
+            indexed_entry = indexed.get(rel_path)
+            if indexed_entry is not None and (record is None or indexed_entry[0] != record.id):
+                stale_candidate_ids.add(indexed_entry[0])
+
+        # Remove truly stale IDs first so freed citekeys are available to newly added/replaced
+        # cards, while deferring IDs that reappear at a new path so embeddings survive moves.
+        for doc_id in stale_candidate_ids:
             if doc_id not in candidate_reappearing_ids and doc_id not in active_ids:
                 self.index.remove_object(doc_id)
                 removed_ids.add(doc_id)
 
-        stale_candidate_ids: set[str] = set(vanished_ids)
         for rel_path, mtime_ns, size, record in parsed_changed:
-            indexed_entry = indexed.get(rel_path)
             if record is None:
                 skipped_paths.append(rel_path)
-                if indexed_entry is not None:
-                    old_id = indexed_entry[0]
-                    stale_candidate_ids.add(old_id)
-                    if (
-                        old_id not in candidate_reappearing_ids
-                        and old_id not in active_ids
-                        and self.index.get_path(old_id) == rel_path
-                    ):
-                        self.index.remove_object(old_id)
-                        removed_ids.add(old_id)
                 continue
             if record.id in active_ids:
                 skipped_paths.append(rel_path)
@@ -722,21 +716,8 @@ class VaultService:
             ):
                 skipped_paths.append(rel_path)
                 continue
-            if indexed_entry is not None and indexed_entry[0] != record.id:
-                old_id = indexed_entry[0]
-                stale_candidate_ids.add(old_id)
-                if (
-                    old_id not in candidate_reappearing_ids
-                    and old_id not in active_ids
-                    and self.index.get_path(old_id) == rel_path
-                ):
-                    self.index.remove_object(old_id)
-                    removed_ids.add(old_id)
             active_ids.add(record.id)
-            if record.id in removed_ids:
-                removed_ids.discard(record.id)
-                updated += 1
-            elif record.id in existing_ids:
+            if record.id in existing_ids:
                 updated += 1
             else:
                 added += 1

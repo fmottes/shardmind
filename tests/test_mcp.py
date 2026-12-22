@@ -2212,3 +2212,46 @@ class MCPToolsTest(unittest.TestCase):
         self.assertFalse(response["ok"])
         self.assertEqual(response["error"]["code"], "INVALID_INPUT")
         self.assertNotIn("Milestone", response["error"]["message"])
+
+    def test_get_context_skips_candidate_on_read_verified_path_symlink_race(self) -> None:
+        from shardmind.errors import InvalidInputError
+
+        seed = self.runtime.tools.create_note(
+            title="Seed Note",
+            content="References [[raced-target]].",
+            relative_path="notes/inbox/seed-race.md",
+        )
+        raced = self.runtime.tools.create_note(
+            title="Raced Target",
+            content="Target body.",
+            relative_path="notes/inbox/raced-target.md",
+        )
+        self.assertTrue(seed["ok"])
+        self.assertTrue(raced["ok"])
+
+        real_read = self.runtime.vault.read_object
+
+        def selective_read(obj_id: str) -> object:
+            if obj_id == raced["result"]["id"]:
+                raise InvalidInputError("symlink escape")
+            return real_read(obj_id)
+
+        with (
+            patch.object(
+                self.runtime.vault,
+                "read_verified_path",
+                side_effect=InvalidInputError("symlink escape"),
+            ),
+            patch.object(
+                self.runtime.vault,
+                "read_object",
+                side_effect=selective_read,
+            ),
+        ):
+            ctx = self.runtime.tools.get_context(seed_ids=[seed["result"]["id"]])
+
+        self.assertTrue(ctx["ok"])
+        self.assertEqual(
+            [item["id"] for item in ctx["result"]["objects_included"]],
+            [seed["result"]["id"]],
+        )
