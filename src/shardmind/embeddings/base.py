@@ -81,6 +81,26 @@ def dot_product(a: Sequence[float], b: Sequence[float]) -> float:
     return math.fsum(x * y for x, y in zip(a, b, strict=True))
 
 
+def default_model_prefixes(model_id: str) -> tuple[str, str]:
+    """Return trained (query_prefix, document_prefix) defaults for known model families."""
+    lowered = model_id.lower()
+    if "nomic-embed" in lowered:
+        return ("search_query: ", "search_document: ")
+    if "qwen3-embedding" in lowered:
+        return (
+            "Instruct: Given a search query, retrieve relevant passages that answer the query\n"
+            "Query:",
+            "",
+        )
+    if "bge-" in lowered and "v1.5" in lowered:
+        return ("Represent this sentence for searching relevant passages: ", "")
+    if "embeddinggemma" in lowered:
+        return ("task: search result | query: ", "title: none | text: ")
+    if "e5-" in lowered:
+        return ("query: ", "passage: ")
+    return ("", "")
+
+
 def default_min_semantic_score(model_id: str, backend_name: str) -> float:
     """Return a default cosine similarity noise threshold for the given backend/model."""
     if backend_name == "hash":

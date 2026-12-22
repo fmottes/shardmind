@@ -109,8 +109,8 @@ class Settings:
     embedding_cache_dir: Path | None = None
     embedding_idle_seconds: float = 300.0
     embedding_dimensions: int | None = None
-    embedding_query_prefix: str = ""
-    embedding_document_prefix: str = ""
+    embedding_query_prefix: str | None = None
+    embedding_document_prefix: str | None = None
     min_semantic_score: float | None = None
 
     @classmethod
@@ -147,8 +147,8 @@ class Settings:
             "SHARDMIND_EMBEDDING_DIMENSIONS",
             os.environ.get("SHARDMIND_EMBEDDING_DIMENSIONS") or "",
         )
-        embedding_query_prefix = os.environ.get("SHARDMIND_EMBEDDING_QUERY_PREFIX") or ""
-        embedding_document_prefix = os.environ.get("SHARDMIND_EMBEDDING_DOCUMENT_PREFIX") or ""
+        embedding_query_prefix = os.environ.get("SHARDMIND_EMBEDDING_QUERY_PREFIX")
+        embedding_document_prefix = os.environ.get("SHARDMIND_EMBEDDING_DOCUMENT_PREFIX")
         min_semantic_score = _parse_optional_score(
             "SHARDMIND_MIN_SEMANTIC_SCORE",
             os.environ.get("SHARDMIND_MIN_SEMANTIC_SCORE") or "",

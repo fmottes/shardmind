@@ -3,7 +3,9 @@ from __future__ import annotations
 import io
 import json
 import math
+import os
 import sys
+import tempfile
 import time
 import types
 import unittest
@@ -23,6 +25,7 @@ from shardmind.embeddings import (
     OpenAICompatEmbeddingProvider,
     create_embedding_provider,
     default_min_semantic_score,
+    default_model_prefixes,
     dot_product,
     normalize_vector,
     pack_vector,
@@ -99,6 +102,25 @@ class VectorUtilsTest(unittest.TestCase):
     def test_dot_product_rejects_length_mismatch(self) -> None:
         with self.assertRaises(EmbeddingError):
             dot_product([1.0, 2.0], [1.0])
+
+    def test_default_model_prefixes(self) -> None:
+        self.assertEqual(
+            default_model_prefixes("nomic-ai/nomic-embed-text-v1.5-Q"),
+            ("search_query: ", "search_document: "),
+        )
+        qwen_q, qwen_d = default_model_prefixes("Qwen/Qwen3-Embedding-0.6B-Q")
+        self.assertTrue(qwen_q.startswith("Instruct: "))
+        self.assertIn("Query:", qwen_q)
+        self.assertEqual(qwen_d, "")
+        self.assertEqual(
+            default_model_prefixes("BAAI/bge-small-en-v1.5"),
+            ("Represent this sentence for searching relevant passages: ", ""),
+        )
+        self.assertEqual(
+            default_model_prefixes("google/embeddinggemma-300m"),
+            ("task: search result | query: ", "title: none | text: "),
+        )
+        self.assertEqual(default_model_prefixes("unknown/model"), ("", ""))
 
     def test_default_min_semantic_score_by_model(self) -> None:
         self.assertEqual(default_min_semantic_score("hash-v1", "hash"), 0.15)
@@ -219,10 +241,11 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
         fake_mod = types.ModuleType("fastembed")
         fake_mod.TextEmbedding = _FakeTextEmbedding  # type: ignore[attr-defined]
         provider = FastEmbedEmbeddingProvider(
-            model_name="fake/model",
+            model_name="nomic-ai/nomic-embed-text-v1.5-Q",
             cache_dir=Path("/tmp/cache"),
             idle_unload_seconds=0.05,
             dimensions=2,
+            isolate_process=False,
         )
         self.addCleanup(provider.close)
 
@@ -239,8 +262,11 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
             self.assertEqual(len(_FakeTextEmbedding.instances), 1)
             fake_model = _FakeTextEmbedding.instances[0]
             self.assertEqual(fake_model.cache_dir, "/tmp/cache")
-            self.assertEqual(fake_model.calls[0], ("passage_embed", ["d1", "d2"]))
-            self.assertEqual(fake_model.calls[1], ("query_embed", ["q1"]))
+            self.assertEqual(
+                fake_model.calls[0],
+                ("embed", ["search_document: d1", "search_document: d2"]),
+            )
+            self.assertEqual(fake_model.calls[1], ("embed", ["search_query: q1"]))
             self.assertEqual(len(docs), 2)
             self.assertEqual(len(docs[0]), 2)
             self.assertEqual(len(query), 2)
@@ -261,14 +287,15 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
         provider.close()
         self.assertFalse(provider.is_loaded)
 
-    def test_explicit_prefix_uses_embed_method(self) -> None:
+    def test_explicit_prefix_override_including_empty(self) -> None:
         fake_mod = types.ModuleType("fastembed")
         fake_mod.TextEmbedding = _FakeTextEmbedding  # type: ignore[attr-defined]
         provider = FastEmbedEmbeddingProvider(
-            model_name="fake/model",
+            model_name="nomic-ai/nomic-embed-text-v1.5-Q",
             idle_unload_seconds=0.0,
-            query_prefix="Q: ",
-            document_prefix="D: ",
+            query_prefix="",
+            document_prefix="",
+            isolate_process=False,
         )
         self.addCleanup(provider.close)
 
@@ -277,15 +304,71 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
             provider.embed_query("qry")
 
         fake_model = _FakeTextEmbedding.instances[0]
-        self.assertEqual(fake_model.calls, [("embed", ["D: doc"]), ("embed", ["Q: qry"])])
+        self.assertEqual(fake_model.calls, [("embed", ["doc"]), ("embed", ["qry"])])
         self.assertEqual(provider.dimensions, 4)
 
     def test_missing_fastembed_raises_unavailable(self) -> None:
-        provider = FastEmbedEmbeddingProvider(model_name="fake/model", idle_unload_seconds=0.0)
+        provider = FastEmbedEmbeddingProvider(
+            model_name="fake/model",
+            idle_unload_seconds=0.0,
+            isolate_process=False,
+        )
         self.addCleanup(provider.close)
         with patch.dict(sys.modules, {"fastembed": None}):
             with self.assertRaises(EmbeddingUnavailableError):
                 provider.embed_query("hello")
+
+    def test_isolated_worker_round_trip_noise_safety_and_idle_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            stub_dir = Path(tempdir)
+            (stub_dir / "fastembed.py").write_text(
+                "import sys\n"
+                "class TextEmbedding:\n"
+                "    def __init__(self, model_name, cache_dir=None):\n"
+                "        self.model_name = model_name\n"
+                "        print('noisy stdout banner from library', flush=True)\n"
+                "    def embed(self, texts):\n"
+                "        return [[float(len(t)), 1.0, 2.0, 3.0] for t in texts]\n",
+                encoding="utf-8",
+            )
+            existing_pp = os.environ.get("PYTHONPATH", "")
+            new_pp = f"{stub_dir}{os.pathsep}{existing_pp}" if existing_pp else str(stub_dir)
+            with (
+                patch.dict("os.environ", {"PYTHONPATH": new_pp}, clear=False),
+                patch("importlib.util.find_spec", return_value=object()),
+            ):
+                provider = FastEmbedEmbeddingProvider(
+                    model_name="fake/isolated",
+                    idle_unload_seconds=0.15,
+                    query_prefix="Q: ",
+                    document_prefix="D: ",
+                    isolate_process=True,
+                )
+                self.addCleanup(provider.close)
+                self.assertFalse(provider.is_loaded)
+
+                docs = provider.embed_documents(["alpha", "beta"])
+                self.assertTrue(provider.is_loaded)
+                self.assertEqual(len(docs), 2)
+                self.assertAlmostEqual(dot_product(docs[0], docs[0]), 1.0, places=6)
+
+                query = provider.embed_query("alpha")
+                self.assertEqual(len(query), 4)
+                self.assertAlmostEqual(dot_product(query, query), 1.0, places=6)
+
+                # Wait for idle auto-exit of the worker process.
+                deadline = time.monotonic() + 2.0
+                while provider.is_loaded and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertFalse(provider.is_loaded)
+
+                # Respawns cleanly on next call.
+                respawned = provider.embed_query("gamma")
+                self.assertTrue(provider.is_loaded)
+                self.assertEqual(len(respawned), 4)
+
+                provider.close()
+                self.assertFalse(provider.is_loaded)
 
 
 class SettingsAndFactoryTest(unittest.TestCase):
