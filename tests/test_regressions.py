@@ -665,3 +665,154 @@ class ReviewTests(unittest.TestCase):
         a, b, c = note("a", "[[b]] [[c]]"), note("b", "[[c]]"), note("c", "Hello")
         _, edges, _ = self.r.index.get_ego_graph([a.id], max_hops=1)
         self.assertIn((b.id, c.id), edges)
+
+    def test_publish_new_fallback_closes_fd_and_unlinks_when_fstat_fails(self):
+        import errno
+
+        from shardmind.vault.writes import publish_new
+
+        source = self.root / "src.md"
+        target = self.root / "dst.md"
+        source.write_text("payload", encoding="utf-8")
+
+        real_fstat = os.fstat
+        real_close = os.close
+        calls = 0
+        closed_fds: list[int] = []
+
+        def fail_second_fstat(fd: int):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise OSError("fstat failed")
+            return real_fstat(fd)
+
+        def track_close(fd: int):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with (
+            patch("shardmind.vault.writes.os.link", side_effect=OSError(errno.ENOTSUP, "no link")),
+            patch("shardmind.vault.writes.os.fstat", side_effect=fail_second_fstat),
+            patch("shardmind.vault.writes.os.close", side_effect=track_close),
+            self.assertRaises(OSError),
+        ):
+            with publish_new(source, target):
+                pass
+        self.assertFalse(target.exists())
+        self.assertTrue(closed_fds)
+
+    def test_remove_object_prunes_duplicate_ids(self):
+        note, _ = self.r.vault.create_note("body", title="Dup Owner")
+        self.r.index.remember_copy(note.id, "notes/inbox/copy.md")
+        self.assertEqual(self.r.index.duplicate_paths(note.id), ["notes/inbox/copy.md"])
+        self.r.index.remove_object(note.id)
+        self.assertEqual(self.r.index.duplicate_paths(note.id), [])
+
+    def test_lexical_rows_chunks_large_restrict_ids(self):
+        from shardmind.index.search import collapse_search_results, lexical_rows
+
+        # Put the higher-scoring title match in a later batch than the body-only match.
+        n_low, _ = self.r.vault.create_note("uniquebatchtoken alpha", title="Batch Low")
+        n_high, _ = self.r.vault.create_note(
+            "uniquebatchtoken beta", title="uniquebatchtoken Batch High"
+        )
+        assert self.r.index.connection is not None
+        padded = [n_low.id, *[f"pad-{i:04d}" for i in range(1100)], n_high.id, n_low.id]
+        rows = lexical_rows(
+            self.r.index.connection,
+            "uniquebatchtoken",
+            top_k=10,
+            restrict_ids=padded,
+        )
+        hits = collapse_search_results(rows, 10)
+        self.assertEqual([h.id for h in hits], [n_high.id, n_low.id])
+
+        # Verify global ordering + top_k/offset pagination across batches.
+        paged = lexical_rows(
+            self.r.index.connection,
+            "uniquebatchtoken",
+            top_k=1,
+            offset=1,
+            restrict_ids=padded,
+        )
+        self.assertEqual([h.id for h in collapse_search_results(paged, 10)], [n_low.id])
+
+        id_rows = lexical_rows(
+            self.r.index.connection,
+            "uniquebatchtoken",
+            top_k=1,
+            offset=0,
+            ids_only=True,
+            restrict_ids=padded,
+        )
+        self.assertEqual([str(row[0]) for row in id_rows], [n_high.id])
+
+    def test_search_restarts_offset_when_later_page_refreshes_paper_claims(self):
+        from shardmind.models import PaperCard, SearchResult
+
+        def make_hit(doc_id: str, path: str) -> SearchResult:
+            return SearchResult(
+                id=doc_id,
+                type="paper-card",
+                title=doc_id,
+                path=path,
+                score=1.0,
+                matched_sections=["Summary"],
+                snippet="snippet",
+                tags=[],
+            )
+
+        card = PaperCard(id="paper-" + "a" * 32, title="Conflicting")
+        refreshed = False
+
+        def fake_live_page(fetch, _cache, **_kwargs):
+            # Pull current page_offset by probing fetch() closure via search_with_mode mock.
+            rows = fetch()
+            out = []
+            for row in rows:
+                doc_id = str(row["id"])
+                if not refreshed and doc_id == "p-drop":
+                    out.append((row, (None, str(row["path"]))))
+                elif not refreshed and doc_id == "p-conf":
+                    out.append((row, (card, str(row["path"]))))
+                else:
+                    out.append((row, None))
+            return out
+
+        def fake_search(**kwargs):
+            off = kwargs["offset"]
+            k = kwargs["top_k"]
+            if not refreshed:
+                all_hits = [
+                    make_hit("p-drop", "notes/drop.md"),
+                    make_hit("p-keep", "notes/keep.md"),
+                    make_hit("p-conf", "library/papers/conf.md"),
+                    make_hit("p-shift", "library/papers/shift.md"),
+                ]
+            else:
+                # Evicting p-drop shifts p-shift from index 3 -> index 1.
+                all_hits = [
+                    make_hit("p-keep", "notes/keep.md"),
+                    make_hit("p-shift", "library/papers/shift.md"),
+                ]
+            return all_hits[off : off + k], "lexical"
+
+        def fake_refresh():
+            nonlocal refreshed
+            refreshed = True
+
+        with (
+            patch.object(self.r.index, "search_with_mode", side_effect=fake_search),
+            patch.object(self.r.index, "get_document_stats_by_ids", return_value={}),
+            patch.object(self.r.tools.live, "_live_page", side_effect=fake_live_page),
+            patch.object(self.r.vault, "refresh_paper_claims", side_effect=fake_refresh),
+        ):
+            hits = self.r.tools.live.search_live_results(
+                query="anything",
+                object_types=None,
+                path_scope=None,
+                top_k=2,
+                tags=None,
+            )
+        self.assertEqual([h.id for h in hits], ["p-keep", "p-shift"])

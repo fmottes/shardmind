@@ -256,6 +256,12 @@ class LiveReconciler:
                     # Resolve swapped and duplicate citekeys before applying the offset.
                     self.vault.refresh_paper_claims()
                     refreshed_papers = True
+                    if page_offset > offset:
+                        page_offset = offset
+                        results.clear()
+                        seen.clear()
+                        cache = [None]
+                        continue
                 cache = [None]
                 page = self._live_page(fetch, cache)
             for row, conflict in page:

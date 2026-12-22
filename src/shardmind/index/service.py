@@ -292,6 +292,7 @@ class IndexService:
         connection = self._require_connection()
         with connection:
             self._delete_object_rows(connection, document_id)
+            connection.execute("DELETE FROM duplicate_ids WHERE document_id = ?", (document_id,))
             connection.execute("DELETE FROM documents WHERE id = ?", (document_id,))
 
     def get_path(self, document_id: str) -> str | None:

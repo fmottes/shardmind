@@ -12,6 +12,7 @@ from shardmind.models import SearchResult
 RRF_K = 30
 RRF_LEXICAL_WEIGHT = 1.15
 RRF_SEMANTIC_WEIGHT = 1.0
+_RESTRICT_ID_BATCH_SIZE = 500
 
 
 def path_scope_clause(
@@ -236,10 +237,48 @@ def lexical_rows(
         year_max=year_max,
     )
     if restrict_ids is not None:
-        if not restrict_ids:
+        unique_ids = list(dict.fromkeys(restrict_ids))
+        if not unique_ids:
             return []
-        filters.append("d.id IN (" + ",".join("?" for _ in restrict_ids) + ")")
-        filter_params.extend(restrict_ids)
+        if len(unique_ids) > _RESTRICT_ID_BATCH_SIZE:
+            combined: list[sqlite3.Row] = []
+            for start in range(0, len(unique_ids), _RESTRICT_ID_BATCH_SIZE):
+                batch = unique_ids[start : start + _RESTRICT_ID_BATCH_SIZE]
+                combined.extend(
+                    lexical_rows(
+                        connection,
+                        query,
+                        object_types=object_types,
+                        path_scope=path_scope,
+                        top_k=-1,
+                        tags=tags,
+                        status=status,
+                        year=year,
+                        year_min=year_min,
+                        year_max=year_max,
+                        offset=0,
+                        ids_only=ids_only,
+                        restrict_ids=batch,
+                    )
+                )
+            end = None if top_k < 0 else offset + top_k
+            if ids_only:
+                combined.sort(key=lambda row: (float(row["doc_rank"]), str(row["id"])))
+                return combined[offset:end]
+            doc_ranks: dict[str, float] = {}
+            for row in combined:
+                doc_id = str(row["id"])
+                if doc_id not in doc_ranks:
+                    doc_ranks[doc_id] = float(row["doc_rank"])
+            ordered_ids = sorted(doc_ranks, key=lambda doc_id: (doc_ranks[doc_id], doc_id))
+            selected = set(ordered_ids[offset:end])
+            filtered = [row for row in combined if str(row["id"]) in selected]
+            filtered.sort(
+                key=lambda row: (float(row["doc_rank"]), str(row["id"]), float(row["rank"]))
+            )
+            return filtered
+        filters.append("d.id IN (" + ",".join("?" for _ in unique_ids) + ")")
+        filter_params.extend(unique_ids)
     where_clause = f"AND {' AND '.join(filters)}" if filters else ""
     quoted_terms = [_quote_fts_term(term) for term in terms]
     if len(quoted_terms) == 1:
@@ -292,7 +331,7 @@ def lexical_rows(
         )
     """
     sql += (
-        "SELECT id FROM top_docs ORDER BY doc_rank,id"
+        "SELECT id, doc_rank FROM top_docs ORDER BY doc_rank, id"
         if ids_only
         else """
         SELECT m.*, td.doc_rank

@@ -8,7 +8,7 @@ import logging
 import os
 import shutil
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from functools import wraps
 from pathlib import Path
@@ -61,19 +61,27 @@ def publish_new(source: Path, target: Path) -> Iterator[None]:
         fd = os.open(
             target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0), mode
         )
-        created = os.fstat(fd)
+        created: os.stat_result | None = None
+        writer = None
         try:
-            with os.fdopen(fd, "wb") as writer:
+            created = os.fstat(fd)
+            writer = os.fdopen(fd, "wb")
+            with writer:
                 shutil.copyfileobj(reader, writer)
         except BaseException:
-            if target.exists() and os.path.samestat(created, target.lstat()):
-                target.unlink()
+            if writer is None:
+                with suppress(OSError):
+                    os.close(fd)
+            with suppress(OSError):
+                if created is None or os.path.samestat(created, target.lstat()):
+                    target.unlink()
             raise
     try:
         yield
     except BaseException:
-        if target.exists() and os.path.samestat(created, target.lstat()):
-            target.unlink()
+        with suppress(OSError):
+            if created is not None and os.path.samestat(created, target.lstat()):
+                target.unlink()
         raise
 
 
