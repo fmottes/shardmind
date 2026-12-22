@@ -37,7 +37,7 @@ from shardmind.schemas import SchemaStore
 from shardmind.tags import normalize_tag_list
 from shardmind.vault.bootstrap import VAULT_DIRS, bootstrap_vault
 from shardmind.vault.external import external_id, identity_path, read_external
-from shardmind.vault.ids import note_id, paper_card_id, short_id, slugify
+from shardmind.vault.ids import note_id, paper_card_id, short_id, slugify, title_key
 from shardmind.vault.markdown import (
     object_from_parts,
     parse_frontmatter,
@@ -700,110 +700,72 @@ class VaultService:
     def sync_index(self) -> dict[str, object]:
         if self.index is None:
             raise RuntimeError("IndexService is required for sync_index.")
-        disk_stats: dict[str, tuple[int, int]] = {}
-        for path in self._object_paths():
-            rel_path = path.relative_to(self.vault_path).as_posix()
+        summary = self._sync_documents()
+        return {**summary, **self.index.backfill_embeddings().to_dict()}
+
+    @serialized
+    def _sync_documents(self, *, papers_only: bool = False) -> dict[str, object]:
+        assert self.index is not None
+        indexed = self.index.sync_state(papers_only=papers_only)
+        existing = {row[0] for row in indexed.values()}
+        active: set[str] = set()
+        citekeys: set[str] = set()
+        changed = []
+        skipped = []
+        for path in self._paper_card_paths() if papers_only else self._object_paths():
+            rel = path.relative_to(self.vault_path).as_posix()
             try:
+                if path.resolve() != self._resolved_vault_path / rel:
+                    skipped.append(rel)
+                    continue
                 st = path.stat()
-            except OSError:
+            except (OSError, RuntimeError):
+                skipped.append(rel)
                 continue
-            disk_stats[rel_path] = (st.st_mtime_ns, st.st_size)
-
-        indexed = self.index.get_all_document_stats()
-        existing_ids = {doc_id for doc_id, _, _ in indexed.values()}
-        removed_ids: set[str] = set()
-        added = 0
-        updated = 0
-        unchanged = 0
-        skipped_paths: list[str] = []
-
-        unchanged_paths: set[str] = set()
-        active_ids: set[str] = set()
-        for rel_path, (mtime_ns, size) in disk_stats.items():
-            indexed_entry = indexed.get(rel_path)
-            if (
-                indexed_entry is not None
-                and indexed_entry[1] == mtime_ns
-                and indexed_entry[2] == size
-            ):
-                unchanged_paths.add(rel_path)
-                active_ids.add(indexed_entry[0])
-                unchanged += 1
-
-        vanished_ids = {
-            doc_id
-            for indexed_path, (doc_id, _, _) in indexed.items()
-            if indexed_path not in disk_stats
-        }
-        parsed_changed: list[tuple[str, int, int, ObjectRecord | None]] = []
-        for rel_path, (mtime_ns, size) in disk_stats.items():
-            if rel_path in unchanged_paths:
-                continue
-            parsed = self._safe_parse_object_path(self.vault_path / rel_path)
-            parsed_changed.append((rel_path, mtime_ns, size, None if parsed is None else parsed[0]))
-
-        candidate_reappearing_ids = {
-            record.id for _, _, _, record in parsed_changed if record is not None
-        }
-        stale_candidate_ids: set[str] = set(vanished_ids)
-        for rel_path, _, _, record in parsed_changed:
-            indexed_entry = indexed.get(rel_path)
-            if indexed_entry is not None and (record is None or indexed_entry[0] != record.id):
-                stale_candidate_ids.add(indexed_entry[0])
-
-        # Remove truly stale IDs first so freed citekeys are available to newly added/replaced
-        # cards, while deferring IDs that reappear at a new path so embeddings survive moves.
-        for doc_id in stale_candidate_ids:
-            if doc_id not in candidate_reappearing_ids and doc_id not in active_ids:
-                self.index.remove_object(doc_id)
-                removed_ids.add(doc_id)
-
-        for rel_path, mtime_ns, size, record in parsed_changed:
-            if record is None:
-                skipped_paths.append(rel_path)
-                continue
-            if record.id in active_ids:
-                skipped_paths.append(rel_path)
-                continue
-            if (
-                isinstance(record, PaperCard)
-                and record.citekey
-                and self.index.find_duplicate_paper_cards(
-                    citekey=record.citekey,
-                    exclude_id=record.id,
-                )
-            ):
-                skipped_paths.append(rel_path)
-                continue
-            active_ids.add(record.id)
-            if record.id in existing_ids:
-                updated += 1
+            old = indexed.get(rel)
+            if old and old[1:3] == (st.st_mtime_ns, st.st_size):
+                active.add(old[0])
+                if old[3]:
+                    citekeys.add(old[3])
             else:
-                added += 1
-                existing_ids.add(record.id)
-            self.index.reindex_object(
-                record,
-                rel_path,
-                mtime_ns=mtime_ns,
-                size=size,
-                embed=False,
-            )
+                changed.append((path, rel, st.st_mtime_ns, st.st_size))
 
-        for doc_id in stale_candidate_ids:
-            if doc_id not in active_ids and doc_id not in removed_ids:
-                self.index.remove_object(doc_id)
-                removed_ids.add(doc_id)
-
-        embed_report = self.index.backfill_embeddings()
+        unchanged = len(active)
+        changes = []
+        # Prefer existing owners over copies, regardless of their filename order.
+        changed.sort(key=lambda entry: entry[1] not in indexed)
+        for path, rel, mtime, size in changed:
+            parsed = self._safe_parse_object_path(path)
+            if not parsed:
+                skipped.append(rel)
+                continue
+            record, _ = parsed
+            key = record.citekey if isinstance(record, PaperCard) else ""
+            if record.id in active or (key and key in citekeys):
+                skipped.append(rel)
+                continue
+            active.add(record.id)
+            if key:
+                citekeys.add(key)
+            changes.append((record, rel, mtime, size))
+        self.index.apply_changes(changes, existing - active)
+        added = len(active - existing)
         return {
             "added": added,
-            "updated": updated,
-            "removed": len(removed_ids),
+            "updated": len(changes) - added,
+            "removed": len(existing - active),
             "unchanged": unchanged,
-            "skipped_paths": skipped_paths,
-            "skipped_count": len(skipped_paths),
-            **embed_report.to_dict(),
+            "skipped_paths": sorted(skipped),
+            "skipped_count": len(skipped),
         }
+
+    @serialized
+    def rebuild_index(self) -> tuple[int, list[str], list[str]]:
+        if self.index is None:
+            raise RuntimeError("IndexService is required for rebuild.")
+        records, skipped = self.list_indexable_objects_with_stats()
+        duplicates = self.index.rebuild(records, embed=False)
+        return len(records) - len(duplicates), skipped, duplicates
 
     def log_write(
         self,
@@ -902,37 +864,16 @@ class VaultService:
         *,
         exclude_id: str | None = None,
     ) -> str | None:
-        normalized_title = slugify(title) if title else ""
+        normalized_title = title_key(title)
         if self.index is not None:
-            candidates = self.index.find_duplicate_paper_cards(
-                normalized_title=normalized_title,
-                url=url,
-                citekey=citekey,
-                exclude_id=exclude_id,
+            self._sync_documents(papers_only=True)
+            return self.index.find_duplicate_paper_card(
+                normalized_title=normalized_title, url=url, citekey=citekey, exclude_id=exclude_id
             )
-            for candidate_id in candidates:
-                indexed_path = self.index.get_path(candidate_id)
-                if indexed_path is None:
-                    continue
-                resolved = self.reconcile_index_entry(candidate_id, indexed_path)
-                if resolved is None:
-                    continue
-                live_record, live_path = resolved
-                if not isinstance(live_record, PaperCard):
-                    continue
-                matches = (
-                    (bool(normalized_title) and slugify(live_record.title) == normalized_title)
-                    or (bool(url) and live_record.url == url)
-                    or (bool(citekey) and live_record.citekey == citekey)
-                )
-                if matches:
-                    return candidate_id
-                self._try_reindex_if_available(live_record, live_path)
-            return None
         for paper_card, _ in self._paper_card_records():
             if exclude_id is not None and paper_card.id == exclude_id:
                 continue
-            if normalized_title and slugify(paper_card.title) == normalized_title:
+            if normalized_title and title_key(paper_card.title) == normalized_title:
                 return paper_card.id
             if url and paper_card.url and paper_card.url == url:
                 return paper_card.id
@@ -1182,6 +1123,23 @@ class VaultService:
     ) -> str:
         if record.id.startswith("external-") and expected_revision is None:
             raise InvalidInputError("External Markdown requires expected_revision from get_object.")
+        if not record.id.startswith("external-"):
+            # A copied file can share the managed ID. Do not mutate either
+            # copy until the identity is unambiguous, even after a rebuild.
+            papers = isinstance(record, PaperCard)
+            known = self.index.sync_state(papers_only=papers) if self.index else {}
+            for other in self._paper_card_paths() if papers else self._object_paths():
+                rel = other.relative_to(self.vault_path).as_posix()
+                if rel == path:
+                    continue
+                old = known.get(rel)
+                if old and old[0] != record.id:
+                    st = other.stat()
+                    if old[1:3] == (st.st_mtime_ns, st.st_size):
+                        continue
+                parsed = self._safe_parse_object_path(other)
+                if parsed and parsed[0].id == record.id:
+                    raise WriteConflictError(f"Duplicate ID in '{path}' and '{rel}'.")
         return self.source_text(record, path, expected_revision)
 
     def _patch(

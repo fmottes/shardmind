@@ -128,7 +128,7 @@ CREATE_SCHEMA_STATEMENTS: tuple[str, ...] = (
     ON documents(updated_at DESC)
     """,
     """
-    CREATE INDEX IF NOT EXISTS documents_path_idx
+    CREATE UNIQUE INDEX IF NOT EXISTS documents_path_idx
     ON documents(path)
     """,
     """

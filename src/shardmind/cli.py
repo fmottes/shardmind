@@ -39,10 +39,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "reindex-all":
-            records, skipped_paths = runtime.vault.list_indexable_objects_with_stats()
-            duplicate_paths = runtime.index.rebuild(records, embed=False)
+            count, skipped_paths, duplicate_paths = runtime.vault.rebuild_index()
             embed_report = runtime.index.backfill_embeddings()
-            print(len(records) - len(duplicate_paths))
+            print(count)
             if skipped_paths:
                 print(
                     f"Skipped {len(skipped_paths)} malformed file(s): {', '.join(skipped_paths)}",

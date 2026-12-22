@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Literal
 
 from shardmind.errors import ShardMindError
+from shardmind.index.graph import fold_text
 from shardmind.index.service import IndexService, SearchMode
 from shardmind.mcp.context import (
     CONTEXT_SEPARATOR,
@@ -94,6 +96,50 @@ class LiveReconciler:
             scan_cache_loader=get_scan_cache,
         )
 
+    def _live_page(
+        self,
+        fetch: Callable[[], list[dict[str, object]]],
+        cache: ScanCacheHolder,
+        *,
+        incoming_target: str | None = None,
+    ) -> list[tuple[dict[str, object], tuple[ObjectRecord, str] | None]]:
+        """Refresh the page after changes that may affect selection or ordering.
+
+        Share one disk scan across retries. Conflicting rows carry their live
+        record so each caller can decide whether its indexed data is usable.
+        """
+        live: list[tuple[dict[str, object], tuple[ObjectRecord, str] | None]] = []
+        for _ in range(64):
+            live = []
+            retry = False
+            if incoming_target is not None:
+                for row in self.index.get_same_stem_documents(incoming_target):
+                    status, _ = self._reconcile_row(row, cache)
+                    retry |= status in {"deleted", "updated", "moved"}
+                if retry:
+                    continue
+            for row in fetch():
+                status, resolved = self._reconcile_row(row, cache)
+                if status in {"deleted", "updated", "moved"}:
+                    retry = True
+                else:
+                    live.append((row, resolved))
+            if not retry:
+                break
+        return live
+
+    def _reconcile_row(
+        self, row: dict[str, object], cache: ScanCacheHolder
+    ) -> tuple[str, tuple[ObjectRecord, str] | None]:
+        mtime, size = row.get("mtime_ns"), row.get("size")
+        return self.reconcile_with_cache(
+            str(row["id"]),
+            str(row["path"]),
+            mtime if isinstance(mtime, int) else 0,
+            size if isinstance(size, int) else 0,
+            cache,
+        )
+
     def list_live_objects(
         self,
         *,
@@ -106,13 +152,8 @@ class LiveReconciler:
         year_min: int | None = None,
         year_max: int | None = None,
     ) -> list[dict[str, object]]:
-        scan_cache_holder: ScanCacheHolder = [None]
-        reindexed_ids: set[str] = set()
-        live_objects: list[dict[str, object]] = []
-        for _ in range(64):
-            stale_found = False
-            live_objects = []
-            indexed_objects = self.index.list_objects(
+        def fetch() -> list[dict[str, object]]:
+            return self.index.list_objects(
                 object_type=object_type,
                 path_scope=path_scope,
                 limit=limit,
@@ -122,68 +163,34 @@ class LiveReconciler:
                 year_min=year_min,
                 year_max=year_max,
             )
-            for candidate in indexed_objects:
-                doc_id = str(candidate["id"])
-                doc_path = str(candidate["path"])
-                raw_mtime = candidate.get("mtime_ns")
-                raw_size = candidate.get("size")
-                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
-                size = raw_size if isinstance(raw_size, int) else 0
-                status_tag, resolved = self.reconcile_with_cache(
-                    doc_id,
-                    doc_path,
-                    mtime_ns,
-                    size,
-                    scan_cache_holder,
-                )
-                if status_tag == "deleted":
-                    stale_found = True
-                    continue
-                if status_tag == "fresh":
-                    obj_type = str(candidate["type"])
-                    title = str(candidate["title"])
-                    live_objects.append(
-                        {
-                            "id": doc_id,
-                            "type": obj_type,
-                            "path": doc_path,
-                            "updated_at": str(candidate["updated_at"]),
-                            **titled_fields(obj_type, title),
-                            **path_reference_fields(doc_path, doc_id),
-                        }
-                    )
-                    continue
-                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
-                    reindexed_ids.add(doc_id)
-                    stale_found = True
-                    continue
-                assert resolved is not None
-                record, path = resolved
-                if (
-                    (object_type is not None and record.type != object_type)
-                    or not self.matches_path_scope(path, path_scope)
-                    or not self.matches_paper_filters(
-                        record,
-                        status=status,
-                        year=year,
-                        year_min=year_min,
-                        year_max=year_max,
-                    )
+
+        results: list[dict[str, object]] = []
+        for row, conflict in self._live_page(fetch, [None]):
+            doc_id = str(row["id"])
+            path = str(row["path"])
+            kind, title, updated = str(row["type"]), str(row["title"]), str(row["updated_at"])
+            if conflict:
+                record, path = conflict
+                kind, title, updated = record.type, record.title, record.updated_at
+                if not self.matches_paper_filters(
+                    record, status=status, year=year, year_min=year_min, year_max=year_max
                 ):
                     continue
-                live_objects.append(
-                    {
-                        "id": record.id,
-                        "type": record.type,
-                        "path": path,
-                        "updated_at": record.updated_at,
-                        **titled_fields(record.type, record.title),
-                        **path_reference_fields(path, doc_id),
-                    }
-                )
-            if not stale_found:
-                return live_objects[:limit]
-        return live_objects[:limit]
+            if (object_type and kind != object_type) or not self.matches_path_scope(
+                path, path_scope
+            ):
+                continue
+            results.append(
+                {
+                    "id": doc_id,
+                    "type": kind,
+                    "path": path,
+                    "updated_at": updated,
+                    **titled_fields(kind, title),
+                    **path_reference_fields(path, doc_id),
+                }
+            )
+        return results
 
     def search_live_results_with_mode(
         self,
@@ -200,17 +207,13 @@ class LiveReconciler:
         offset: int = 0,
         search_mode: SearchMode | None = None,
     ) -> tuple[list[SearchResult], SearchMode]:
-        scan_cache_holder: ScanCacheHolder = [None]
-        requested_tags = [tag.casefold() for tag in (tags or [])]
-        reindexed_ids: set[str] = set()
-        live_results: list[SearchResult] = []
         effective_mode: SearchMode = search_mode or "hybrid"
-        for _ in range(64):
-            stale_found = False
-            live_results = []
-            indexed_results, effective_mode = self.index.search_with_mode(
+
+        def fetch() -> list[dict[str, object]]:
+            nonlocal effective_mode
+            hits, effective_mode = self.index.search_with_mode(
                 query=query,
-                object_types=list(object_types) if object_types is not None else None,
+                object_types=list(object_types) if object_types else None,
                 path_scope=path_scope,
                 top_k=top_k,
                 tags=tags,
@@ -221,54 +224,29 @@ class LiveReconciler:
                 offset=offset,
                 search_mode=search_mode,
             )
-            stats_by_id = self.index.get_document_stats_by_ids(
-                [candidate.id for candidate in indexed_results]
-            )
-            for candidate in indexed_results:
-                stat = stats_by_id.get(candidate.id)
-                mtime_ns = stat[1] if stat is not None else 0
-                size = stat[2] if stat is not None else 0
-                status_tag, resolved = self.reconcile_with_cache(
-                    candidate.id,
-                    candidate.path,
-                    mtime_ns,
-                    size,
-                    scan_cache_holder,
+            stats = self.index.get_document_stats_by_ids([hit.id for hit in hits])
+            rows: list[dict[str, object]] = []
+            for hit in hits:
+                stat = stats.get(hit.id)
+                rows.append(
+                    {
+                        "id": hit.id,
+                        "path": hit.path,
+                        "hit": hit,
+                        "mtime_ns": stat[1] if stat and stat[0] == hit.path else 0,
+                        "size": stat[2] if stat else 0,
+                    }
                 )
-                if status_tag == "deleted":
-                    stale_found = True
-                    continue
-                if status_tag == "fresh":
-                    live_results.append(candidate)
-                    continue
-                if status_tag in {"updated", "moved"} and candidate.id not in reindexed_ids:
-                    reindexed_ids.add(candidate.id)
-                    stale_found = True
-                    continue
-                assert resolved is not None
-                record, path = resolved
-                candidate.path = path
-                candidate.title = record.title
-                candidate.type = record.type
-                candidate.tags = list(record.tags)
-                live_tag_set = {tag.casefold() for tag in candidate.tags}
-                if (
-                    (object_types and record.type not in object_types)
-                    or not self.matches_path_scope(path, path_scope)
-                    or (requested_tags and not all(tag in live_tag_set for tag in requested_tags))
-                    or not self.matches_paper_filters(
-                        record,
-                        status=status,
-                        year=year,
-                        year_min=year_min,
-                        year_max=year_max,
-                    )
-                ):
-                    continue
-                live_results.append(candidate)
-            if not stale_found:
-                return live_results[:top_k], effective_mode
-        return live_results[:top_k], effective_mode
+            return rows
+
+        # A metadata refresh cannot validate a stale text snippet or similarity score.
+        results = []
+        for row, conflict in self._live_page(fetch, [None]):
+            hit = row["hit"]
+            assert isinstance(hit, SearchResult)
+            if not conflict and self.matches_path_scope(hit.path, path_scope):
+                results.append(hit)
+        return results, effective_mode
 
     def search_live_results(
         self,
@@ -326,72 +304,16 @@ class LiveReconciler:
         limit: int,
         scan_cache_holder: ScanCacheHolder,
     ) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
-        reindexed_ids: set[str] = set()
-        live_outgoing: list[dict[str, object]] = []
         unresolved: list[dict[str, object]] = []
-        for _ in range(64):
-            stale_found = False
-            live_outgoing = []
-            indexed_outgoing, unresolved = self.index.get_outgoing_links(
-                document_id,
-                object_types=object_types,
-                limit=limit,
+
+        def fetch() -> list[dict[str, object]]:
+            nonlocal unresolved
+            rows, unresolved = self.index.get_outgoing_links(
+                document_id, object_types=object_types, limit=limit
             )
-            for candidate in indexed_outgoing:
-                doc_id = str(candidate["id"])
-                doc_path = str(candidate["path"])
-                raw_mtime = candidate.get("mtime_ns")
-                raw_size = candidate.get("size")
-                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
-                size = raw_size if isinstance(raw_size, int) else 0
-                status_tag, resolved = self.reconcile_with_cache(
-                    doc_id,
-                    doc_path,
-                    mtime_ns,
-                    size,
-                    scan_cache_holder,
-                )
-                if status_tag == "deleted":
-                    stale_found = True
-                    continue
-                sections = candidate["sections"]
-                assert isinstance(sections, list)
-                if status_tag == "fresh":
-                    live_outgoing.append(
-                        self.format_link_node(
-                            doc_id=doc_id,
-                            obj_type=str(candidate["type"]),
-                            title=str(candidate["title"]),
-                            path=doc_path,
-                            sections=sections,
-                        )
-                    )
-                    continue
-                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
-                    reindexed_ids.add(doc_id)
-                    stale_found = True
-                    continue
-                assert resolved is not None
-                live_record, live_path = resolved
-                if status_tag == "conflict" and (
-                    unicodedata.normalize("NFC", PurePosixPath(live_path).stem).casefold()
-                    != unicodedata.normalize("NFC", PurePosixPath(doc_path).stem).casefold()
-                ):
-                    continue
-                if object_types and live_record.type not in object_types:
-                    continue
-                live_outgoing.append(
-                    self.format_link_node(
-                        doc_id=live_record.id,
-                        obj_type=live_record.type,
-                        title=live_record.title,
-                        path=live_path,
-                        sections=sections,
-                    )
-                )
-            if not stale_found:
-                return live_outgoing[:limit], unresolved
-        return live_outgoing[:limit], unresolved
+            return rows
+
+        return self._live_links(fetch, scan_cache_holder, object_types), unresolved
 
     def get_live_incoming_links(
         self,
@@ -401,98 +323,46 @@ class LiveReconciler:
         limit: int,
         scan_cache_holder: ScanCacheHolder,
     ) -> list[dict[str, object]]:
-        reindexed_ids: set[str] = set()
-        live_incoming: list[dict[str, object]] = []
-        for _ in range(64):
-            stale_found = False
-            live_incoming = []
-            for sibling in self.index.get_same_stem_documents(document_id):
-                sib_id = str(sibling["id"])
-                if sib_id in reindexed_ids:
-                    continue
-                sib_path = str(sibling["path"])
-                raw_mtime = sibling.get("mtime_ns")
-                raw_size = sibling.get("size")
-                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
-                size = raw_size if isinstance(raw_size, int) else 0
-                status_tag, _ = self.reconcile_with_cache(
-                    sib_id,
-                    sib_path,
-                    mtime_ns,
-                    size,
-                    scan_cache_holder,
-                )
-                if status_tag == "deleted":
-                    stale_found = True
-                elif status_tag in {"updated", "moved"}:
-                    reindexed_ids.add(sib_id)
-                    stale_found = True
-            if stale_found:
-                continue
-            indexed_incoming = self.index.get_incoming_links(
-                document_id,
-                object_types=object_types,
-                limit=limit,
+        def fetch() -> list[dict[str, object]]:
+            return self.index.get_incoming_links(
+                document_id, object_types=object_types, limit=limit
             )
-            for candidate in indexed_incoming:
-                doc_id = str(candidate["id"])
-                doc_path = str(candidate["path"])
-                raw_mtime = candidate.get("mtime_ns")
-                raw_size = candidate.get("size")
-                mtime_ns = raw_mtime if isinstance(raw_mtime, int) else 0
-                size = raw_size if isinstance(raw_size, int) else 0
-                status_tag, resolved = self.reconcile_with_cache(
-                    doc_id,
-                    doc_path,
-                    mtime_ns,
-                    size,
-                    scan_cache_holder,
-                )
-                if status_tag == "deleted":
-                    stale_found = True
-                    continue
-                sections = candidate["sections"]
-                assert isinstance(sections, list)
-                if status_tag == "fresh":
-                    live_incoming.append(
-                        self.format_link_node(
-                            doc_id=doc_id,
-                            obj_type=str(candidate["type"]),
-                            title=str(candidate["title"]),
-                            path=doc_path,
-                            sections=sections,
-                        )
-                    )
-                    continue
-                if status_tag in {"updated", "moved"} and doc_id not in reindexed_ids:
-                    reindexed_ids.add(doc_id)
-                    stale_found = True
-                    continue
-                assert resolved is not None
-                live_record, live_path = resolved
-                if object_types and live_record.type not in object_types:
-                    continue
-                node_sections = list(sections)
-                if status_tag == "conflict":
-                    live_sections = self.index.live_incoming_sections_for_record(
-                        live_record,
-                        document_id,
-                    )
-                    if not live_sections:
+
+        return self._live_links(fetch, scan_cache_holder, object_types, incoming_target=document_id)
+
+    def _live_links(
+        self,
+        fetch: Callable[[], list[dict[str, object]]],
+        cache: ScanCacheHolder,
+        object_types: list[ObjectType] | None,
+        *,
+        incoming_target: str | None = None,
+    ) -> list[dict[str, object]]:
+        links = []
+        for row, conflict in self._live_page(fetch, cache, incoming_target=incoming_target):
+            sections = row["sections"]
+            assert isinstance(sections, list)
+            path = str(row["path"])
+            kind, title = str(row["type"]), str(row["title"])
+            if conflict:
+                record, live_path = conflict
+                if incoming_target is not None:
+                    sections = self.index.live_incoming_sections_for_record(record, incoming_target)
+                    if not sections:
                         continue
-                    node_sections = live_sections
-                live_incoming.append(
-                    self.format_link_node(
-                        doc_id=live_record.id,
-                        obj_type=live_record.type,
-                        title=live_record.title,
-                        path=live_path,
-                        sections=node_sections,
-                    )
+                elif fold_text(PurePosixPath(path).stem) != fold_text(
+                    PurePosixPath(live_path).stem
+                ):
+                    continue
+                path, kind, title = live_path, record.type, record.title
+            if object_types and kind not in object_types:
+                continue
+            links.append(
+                self.format_link_node(
+                    doc_id=str(row["id"]), obj_type=kind, title=title, path=path, sections=sections
                 )
-            if not stale_found:
-                return live_incoming[:limit]
-        return live_incoming[:limit]
+            )
+        return links
 
     def list_live_tags(
         self,

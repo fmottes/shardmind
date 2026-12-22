@@ -20,8 +20,8 @@ def path_scope_clause(
     normalized = path_scope.strip().rstrip("/")
     if not normalized:
         return None
-    escaped = normalized.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    return (f"({column} = ? OR {column} LIKE ? ESCAPE '\\')", [normalized, f"{escaped}/%"])
+    prefix = normalized + "/"
+    return (f"({column} = ? OR substr({column},1,?) = ?)", [normalized, len(prefix), prefix])
 
 
 def parse_fts_terms(raw_query: str) -> list[str]:

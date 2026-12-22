@@ -14,6 +14,12 @@ def slugify(value: str) -> str:
     return lowered or "untitled"
 
 
+def title_key(value: str) -> str:
+    """Compare titles without collapsing non-ASCII scripts into one filename slug."""
+    normalized = unicodedata.normalize("NFKC", value).casefold().strip()
+    return re.sub(r"[\W_]+", "-", normalized).strip("-") or normalized
+
+
 def note_id() -> str:
     return _object_id("note")
 

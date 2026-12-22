@@ -911,14 +911,13 @@ class KnowledgeTools:
         """
 
         def run() -> dict[str, object]:
-            records, skipped_paths = self.vault.list_indexable_objects_with_stats()
-            duplicate_paths = self.index.rebuild(records, embed=False)
+            count, skipped_paths, duplicate_paths = self.vault.rebuild_index()
             embed_report = self.index.backfill_embeddings()
             all_skipped = [*skipped_paths, *duplicate_paths]
             return {
                 "ok": True,
                 "result": {
-                    "indexed_count": len(records) - len(duplicate_paths),
+                    "indexed_count": count,
                     "skipped_paths": all_skipped,
                     "skipped_count": len(all_skipped),
                     **embed_report.to_dict(),

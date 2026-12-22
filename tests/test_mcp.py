@@ -1613,9 +1613,13 @@ class MCPToolsTest(unittest.TestCase):
         self.assertTrue(resolved["ok"])
         self.assertEqual(
             {item["id"] for item in resolved["result"]["outgoing"]},
-            {pc2["result"]["id"], ext["result"]["id"]},
+            {ext["result"]["id"]},
         )
-        self.assertEqual(resolved["result"]["unresolved"], [])
+        # Explicit sync must evict the skipped card's stale row and its indexed text.
+        self.assertIn(pc2["result"]["path"], synced["result"]["skipped_paths"])
+        self.assertEqual(
+            resolved["result"]["unresolved"], [{"target": "dup-two", "sections": ["Content"]}]
+        )
 
     def test_get_links_incoming_reconciles_deleted_shadowing_sibling(self) -> None:
         shallow = self.runtime.tools.create_note(

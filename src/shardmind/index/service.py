@@ -56,7 +56,7 @@ from shardmind.index.vectors import (
 )
 from shardmind.models import Note, ObjectRecord, PaperCard, SearchResult
 from shardmind.paper_cards import PAPER_CARD_SECTION_LABELS
-from shardmind.vault.ids import slugify
+from shardmind.vault.ids import title_key
 
 LOGGER = logging.getLogger(__name__)
 SearchMode = Literal["hybrid", "lexical", "semantic"]
@@ -126,26 +126,12 @@ class IndexService:
         size: int = 0,
         embed: bool = True,
     ) -> EmbeddingSyncReport | None:
-        tags = list(record.tags)
-        chunks = self._chunks_for_object(record)
-        links = links_for_object(record)
-        metadata = self._document_metadata(record)
-        embedding_specs = build_embedding_chunks(record.title, record.type, chunks)
         connection = self._require_connection()
         with connection:
-            self._upsert_object(
-                connection,
-                record,
-                path,
-                tags,
-                chunks,
-                metadata,
-                links=links,
-                mtime_ns=mtime_ns,
-                size=size,
-                preserve_embeddings=True,
-                embedding_specs=embedding_specs,
+            connection.execute(
+                "DELETE FROM documents WHERE path = ? AND id <> ?", (path, record.id)
             )
+            embedding_specs = self._store_change(connection, record, path, mtime_ns, size)
         if embed and self.embedding_provider is not None:
             return sync_document_embeddings(
                 connection,
@@ -155,6 +141,58 @@ class IndexService:
             )
 
         return None
+
+    def _store_change(
+        self,
+        connection: sqlite3.Connection,
+        record: ObjectRecord,
+        path: str,
+        mtime_ns: int,
+        size: int,
+    ) -> list[EmbeddingChunkSpec]:
+        chunks = self._chunks_for_object(record)
+        specs = build_embedding_chunks(record.title, record.type, chunks)
+        self._upsert_object(
+            connection,
+            record,
+            path,
+            list(record.tags),
+            chunks,
+            self._document_metadata(record),
+            links=links_for_object(record),
+            mtime_ns=mtime_ns,
+            size=size,
+            preserve_embeddings=True,
+            embedding_specs=specs,
+        )
+        return specs
+
+    def sync_state(self, *, papers_only: bool = False) -> dict[str, tuple[str, int, int, str]]:
+        query = "SELECT path,id,mtime_ns,size,citekey FROM documents"
+        if papers_only:
+            query += " WHERE type='paper-card'"
+        return {
+            path: (doc_id, mtime, size, key)
+            for path, doc_id, mtime, size, key in self._require_connection().execute(query)
+        }
+
+    def apply_changes(
+        self, changes: Sequence[tuple[ObjectRecord, str, int, int]], removed: set[str]
+    ) -> None:
+        """Release old claims before assigning new ones, including cyclic swaps."""
+        if not changes and not removed:
+            return
+        connection = self._require_connection()
+        with connection:
+            connection.executemany("DELETE FROM documents WHERE id=?", [(i,) for i in removed])
+            # Temporary paths cannot overlap any valid object root. UPDATE preserves
+            # vector rows on moves, unlike deleting and reinserting each document.
+            connection.executemany(
+                "UPDATE documents SET citekey='',path='@moving/' || id WHERE id=?",
+                [(r.id,) for r, _, _, _ in changes],
+            )
+            for record, path, mtime, size in changes:
+                self._store_change(connection, record, path, mtime, size)
 
     def rebuild(
         self,
@@ -379,7 +417,7 @@ class IndexService:
                    d.mtime_ns, d.size
             FROM documents d
             {where_clause}
-            ORDER BY d.updated_at DESC
+            ORDER BY d.updated_at DESC, d.id ASC
             LIMIT ? OFFSET ?
         """
         params.extend([limit, offset])
@@ -778,7 +816,7 @@ class IndexService:
     def _document_metadata(self, record: ObjectRecord) -> dict[str, object]:
         if isinstance(record, PaperCard):
             return {
-                "normalized_title": slugify(record.title),
+                "normalized_title": title_key(record.title),
                 "url": record.url,
                 "citekey": record.citekey,
                 "status": record.status,

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from shardmind.bootstrap import build_runtime
 from shardmind.index.service import IndexService
+from shardmind.vault.markdown import render_paper_card
 from shardmind.vault.service import VaultService
 
 
@@ -104,7 +105,8 @@ class ReviewTests(unittest.TestCase):
         self.t.sync_index()
         self.t.get_object(relative_path=copy)
         self.t.sync_index()
-        self.t.append_to_note(n.id, "appended")
+        result = self.t.append_to_note(n.id, "appended")
+        self.assertEqual(result["error"]["code"], "WRITE_CONFLICT")
         self.assertNotIn("appended", (self.v / copy).read_text())
 
     def test_simultaneous_appends(self):
@@ -252,3 +254,54 @@ class ReviewTests(unittest.TestCase):
         self.assertTrue(res["ok"], res)
         self.assertEqual(p.read_bytes(), before.replace("[old]", '["old", "new"]').encode())
         self.assertEqual(self.t.list_tags()["result"]["tag_counts"], {"old": 1, "new": 1})
+
+    def test_reuse_path_then_sync(self):
+        n, path = self.r.vault.create_note("old", relative_path="notes/a.md")
+        (self.v / path).unlink()
+        self.r.vault.create_note("new", relative_path=path)
+        self.t.sync_index()
+        self.t.sync_index()
+        self.assertIsNone(self.r.index.get_path(n.id))
+
+    def test_swapped_citekeys(self):
+        a, pa = self.r.vault.create_paper_card(
+            title="A", citekey="aaa2020x", sections={"summary": "vanishedterm"}
+        )
+        b, pb = self.r.vault.create_paper_card(title="B", citekey="bbb2020y")
+        a.citekey, b.citekey = b.citekey, a.citekey
+        a.sections.summary = "replacement text"
+        (self.v / pa).write_text(render_paper_card(a))
+        (self.v / pb).write_text(render_paper_card(b))
+        self.t.sync_index()
+        self.assertEqual(self.t.search("vanishedterm")["result"]["results"], [])
+
+    def test_non_latin_titles_are_distinct(self):
+        self.assertTrue(self.t.create_paper_card(title="机器学习")["ok"])
+        self.assertTrue(self.t.create_paper_card(title="人类语言")["ok"])
+
+    def test_sync_is_atomic_when_second_change_fails(self):
+        for name in ["a", "b"]:
+            (self.v / f"notes/{name}.md").write_text("oldterm")
+        self.t.sync_index()
+        for name in ["a", "b"]:
+            (self.v / f"notes/{name}.md").write_text("newterm plus extra")
+        store = self.r.index._store_change
+
+        def fail_second(connection, record, path, *args):
+            if path.endswith("/b.md"):
+                raise sqlite3.OperationalError("interrupted")
+            return store(connection, record, path, *args)
+
+        with patch.object(self.r.index, "_store_change", fail_second):
+            with self.assertRaises(sqlite3.OperationalError):
+                self.r.vault.sync_index()
+        self.assertEqual(len(self.r.index.search("oldterm")), 2)
+        self.assertEqual(self.r.index.search("newterm"), [])
+        self.assertEqual(self.r.vault.sync_index()["updated"], 2)
+
+    def test_duplicate_check_detects_external_citekey_change(self):
+        card, path = self.r.vault.create_paper_card(title="original", citekey="one2020x")
+        card.citekey = "other2020y"
+        (self.v / path).write_text(render_paper_card(card))
+        result = self.t.create_paper_card(title="second", citekey=card.citekey)
+        self.assertEqual(result["error"]["code"], "DUPLICATE_OBJECT")

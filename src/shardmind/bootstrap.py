@@ -42,8 +42,7 @@ def build_runtime() -> Runtime:
             default_note_destination=settings.default_note_destination,
         )
         if index.needs_rebuild:
-            records, _ = vault.list_indexable_objects_with_stats()
-            index.rebuild(records, embed=False)
+            vault.rebuild_index()
     except BaseException:
         index.close()
         raise
