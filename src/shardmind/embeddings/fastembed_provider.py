@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import gc
 import importlib.util
 import json
@@ -169,9 +170,11 @@ class FastEmbedEmbeddingProvider:
     def _embed_in_process_locked(self, texts: list[str], *, label: str) -> list[list[float]]:
         model = self._load_model_locked()
         try:
-            raw_iter: Iterable[Any] = model.embed(texts)
+            with contextlib.redirect_stdout(sys.stderr):
+                raw_iter: Iterable[Any] = model.embed(texts)
+                raw_vectors = list(raw_iter)
             vectors = normalize_vector_batch(
-                list(raw_iter),
+                raw_vectors,
                 dimensions=self._requested_dimensions,
                 truncate=True,
             )
@@ -293,7 +296,8 @@ class FastEmbedEmbeddingProvider:
         if self._cache_dir is not None:
             kwargs["cache_dir"] = str(self._cache_dir)
         try:
-            self._model = TextEmbedding(**kwargs)
+            with contextlib.redirect_stdout(sys.stderr):
+                self._model = TextEmbedding(**kwargs)
         except Exception as exc:
             raise EmbeddingError(
                 f"Failed to load FastEmbed model '{self._model_name}': {exc}"

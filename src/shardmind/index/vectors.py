@@ -431,12 +431,22 @@ def backfill_embeddings(
     return report
 
 
-def has_embeddings_for_model(connection: sqlite3.Connection, model_id: str) -> bool:
-    """Return True if at least one embedding row exists for model_id."""
-    row = connection.execute(
-        "SELECT 1 FROM embeddings WHERE model_id = ? LIMIT 1",
-        (model_id,),
-    ).fetchone()
+def has_embeddings_for_model(
+    connection: sqlite3.Connection,
+    model_id: str,
+    dims: int | None = None,
+) -> bool:
+    """Return True if at least one embedding row exists for model_id (and dims when given)."""
+    if dims is not None:
+        row = connection.execute(
+            "SELECT 1 FROM embeddings WHERE model_id = ? AND dims = ? LIMIT 1",
+            (model_id, dims),
+        ).fetchone()
+    else:
+        row = connection.execute(
+            "SELECT 1 FROM embeddings WHERE model_id = ? LIMIT 1",
+            (model_id,),
+        ).fetchone()
     return row is not None
 
 

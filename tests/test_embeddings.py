@@ -444,6 +444,39 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 provider.embed_documents(["a", "b"])
         self.assertIsNone(provider.dimensions)
 
+    def test_in_process_redirects_library_stdout_to_stderr(self) -> None:
+        import contextlib
+
+        class _NoisyTextEmbedding:
+            def __init__(self, model_name: str, cache_dir: str | None = None) -> None:
+                _ = (model_name, cache_dir)
+                print("noisy init stdout")
+
+            def embed(self, texts: list[str]) -> list[list[float]]:
+                print("noisy embed stdout")
+                return [[3.0, 4.0] for _ in texts]
+
+        fake_mod = types.ModuleType("fastembed")
+        fake_mod.TextEmbedding = _NoisyTextEmbedding  # type: ignore[attr-defined]
+        provider = FastEmbedEmbeddingProvider(
+            model_name="fake/noisy",
+            idle_unload_seconds=0.0,
+            isolate_process=False,
+        )
+        self.addCleanup(provider.close)
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with (
+            patch.dict(sys.modules, {"fastembed": fake_mod}),
+            contextlib.redirect_stdout(out_buf),
+            contextlib.redirect_stderr(err_buf),
+        ):
+            vectors = provider.embed_query("hello")
+        self.assertEqual(len(vectors), 2)
+        self.assertEqual(out_buf.getvalue(), "")
+        self.assertIn("noisy init stdout", err_buf.getvalue())
+        self.assertIn("noisy embed stdout", err_buf.getvalue())
+
     def test_isolated_worker_round_trip_noise_safety_and_idle_exit(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             stub_dir = Path(tempdir)

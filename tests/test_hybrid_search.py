@@ -292,6 +292,24 @@ class HybridSearchIntegrationTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in res["result"]["results"]], [note["result"]["id"]])
         self.assertEqual(self.provider.query_calls, [])
 
+    def test_hybrid_search_skips_embed_when_only_other_dims_exist(self) -> None:
+        note = self.runtime.tools.create_note(
+            title="KV-cache MRL",
+            content="KV-cache notes stored at a different dimension.",
+        )
+        self.assertTrue(note["ok"])
+        conn = self.runtime.index.connection
+        assert conn is not None
+        with conn:
+            conn.execute("UPDATE embeddings SET dims = 8 WHERE model_id = ?", ("synthetic-v1",))
+
+        self.provider.query_calls.clear()
+        res = self.runtime.tools.search(query="KV-cache")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["result"]["search_mode"], "lexical")
+        self.assertEqual([r["id"] for r in res["result"]["results"]], [note["result"]["id"]])
+        self.assertEqual(self.provider.query_calls, [])
+
     def test_query_vector_cache_separates_provider_instances_with_same_model_id(self) -> None:
         note = self.runtime.tools.create_note(
             title="KV-cache Provider Swap",

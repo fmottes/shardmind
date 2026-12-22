@@ -538,7 +538,11 @@ class IndexService:
         if not query.strip():
             return [], "hybrid"
 
-        if not has_embeddings_for_model(connection, self.embedding_provider.model_id):
+        if not has_embeddings_for_model(
+            connection,
+            self.embedding_provider.model_id,
+            dims=self.embedding_provider.dimensions,
+        ):
             return run_lexical(limit=top_k, start_offset=offset), "lexical"
 
         candidate_k = max(top_k + offset, min(500, (top_k + offset) * 3))

@@ -2401,3 +2401,13 @@ class MCPToolsTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue(ran)
         self.assertIsNone(rt.index.connection)
+
+    def test_run_server_closes_index_when_create_server_fails(self) -> None:
+        from shardmind.mcp.main import run_server
+
+        with (
+            patch("shardmind.mcp.main.create_server", side_effect=RuntimeError("boom")),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            run_server(self.runtime.tools)
+        self.assertIsNone(self.runtime.index.connection)

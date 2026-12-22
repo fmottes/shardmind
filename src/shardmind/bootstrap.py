@@ -33,15 +33,19 @@ def build_runtime() -> Runtime:
         embedding_provider=embedding_provider,
         min_semantic_score=settings.min_semantic_score,
     )
-    vault = VaultService(
-        settings.vault_path,
-        schema_store,
-        index=index,
-        default_note_destination=settings.default_note_destination,
-    )
-    if index.needs_rebuild:
-        records, _ = vault.list_indexable_objects_with_stats()
-        index.rebuild(records, embed=False)
+    try:
+        vault = VaultService(
+            settings.vault_path,
+            schema_store,
+            index=index,
+            default_note_destination=settings.default_note_destination,
+        )
+        if index.needs_rebuild:
+            records, _ = vault.list_indexable_objects_with_stats()
+            index.rebuild(records, embed=False)
+    except BaseException:
+        index.close()
+        raise
     tools = KnowledgeTools(vault=vault, index=index)
     return Runtime(
         settings=settings,

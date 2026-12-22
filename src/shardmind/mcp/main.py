@@ -74,8 +74,8 @@ def create_server(tools: KnowledgeTools) -> FastMCP:
 
 
 def run_server(tools: KnowledgeTools) -> int:
-    server = create_server(tools)
     try:
+        server = create_server(tools)
         try:
             summary = tools.vault.sync_index()
             if any(
