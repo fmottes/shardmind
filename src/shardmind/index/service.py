@@ -46,6 +46,7 @@ from shardmind.index.vectors import (
     EmbeddingChunkSpec,
     EmbeddingSyncReport,
     build_embedding_chunks,
+    embedding_profile,
     has_embeddings_for_model,
     prune_stale_embeddings,
     search_vectors,
@@ -557,6 +558,7 @@ class IndexService:
                 year_min=year_min,
                 year_max=year_max,
                 min_score=self.effective_min_semantic_score(),
+                profile=embedding_profile(self.embedding_provider),
             )
 
         if requested == "lexical":
@@ -586,6 +588,7 @@ class IndexService:
             connection,
             self.embedding_provider.model_id,
             dims=self.embedding_provider.dimensions,
+            profile=embedding_profile(self.embedding_provider),
         ):
             return run_lexical(limit=top_k, start_offset=offset), "lexical"
 

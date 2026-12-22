@@ -305,3 +305,26 @@ class ReviewTests(unittest.TestCase):
         (self.v / path).write_text(render_paper_card(card))
         result = self.t.create_paper_card(title="second", citekey=card.citekey)
         self.assertEqual(result["error"]["code"], "DUPLICATE_OBJECT")
+
+    def test_backfill_racing_new_edit(self):
+        r = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        n, _ = r.vault.create_note("oldword", title="item")
+        writer = self.runtime(SHARDMIND_EMBEDDING_BACKEND="hash")
+        provider = r.index.embedding_provider
+        orig = provider.embed_documents
+
+        def concurrent_edit(texts):
+            self.assertTrue(writer.tools.edit_note(n.id, sections={"content": "newword"})["ok"])
+            return orig(texts)
+
+        with patch.object(provider, "embed_documents", concurrent_edit):
+            self.assertTrue(r.tools.reindex_all()["ok"])
+        results = r.tools.search("oldword", search_mode="semantic")["result"]["results"]
+        self.assertFalse(any("oldword" in h["snippet"] for h in results), results)
+
+    def test_prefix_change_requires_reembedding(self):
+        r, _ = self.fake_http("v1")
+        r.vault.create_note("example")
+        second, mock = self.fake_http("v2")
+        second.vault.sync_index()
+        self.assertTrue(mock.called)

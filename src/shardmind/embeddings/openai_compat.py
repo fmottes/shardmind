@@ -70,6 +70,10 @@ class OpenAICompatEmbeddingProvider:
         return "openai-compat"
 
     @property
+    def endpoint(self) -> str:
+        return self._endpoint
+
+    @property
     def model_id(self) -> str:
         return self._model
 
@@ -80,6 +84,10 @@ class OpenAICompatEmbeddingProvider:
     @property
     def document_prefix(self) -> str:
         return self._document_prefix
+
+    @property
+    def requested_dimensions(self) -> int | None:
+        return self._requested_dimensions
 
     @property
     def dimensions(self) -> int | None:

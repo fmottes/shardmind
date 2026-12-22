@@ -574,6 +574,21 @@ class FastEmbedEmbeddingProviderTest(unittest.TestCase):
                 self.assertIsNone(provider._worker)  # noqa: SLF001
                 provider.close()
 
+    def test_stalled_worker_times_out_and_is_reaped(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "fastembed.py").write_text(
+                "import time\nclass TextEmbedding:\n    def __init__(self, **kw): time.sleep(30)\n"
+            )
+            with (
+                patch.dict(os.environ, {"PYTHONPATH": directory}),
+                patch("importlib.util.find_spec", return_value=object()),
+            ):
+                provider = FastEmbedEmbeddingProvider(timeout_seconds=0.25)
+                self.addCleanup(provider.close)
+                with self.assertRaisesRegex(EmbeddingError, "timed out"):
+                    provider.embed_query("slow")
+                self.assertIsNone(provider._worker)
+
     def test_isolated_worker_recovers_after_external_kill(self) -> None:
         with tempfile.TemporaryDirectory() as tempdir:
             stub_dir = Path(tempdir)

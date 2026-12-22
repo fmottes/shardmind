@@ -27,6 +27,7 @@ def create_embedding_provider(settings: Settings) -> EmbeddingProvider | None:
             model_name=settings.embedding_model or DEFAULT_FASTEMBED_MODEL,
             cache_dir=settings.embedding_cache_dir,
             idle_unload_seconds=settings.embedding_idle_seconds,
+            timeout_seconds=settings.embedding_timeout_seconds,
             query_prefix=settings.embedding_query_prefix,
             document_prefix=settings.embedding_document_prefix,
             dimensions=settings.embedding_dimensions,

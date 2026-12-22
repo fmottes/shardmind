@@ -111,40 +111,62 @@ def _embed_and_pack(
     return [(len(vec), pack_vector(vec)) for vec in normalized_batch]
 
 
+def embedding_profile(provider: EmbeddingProvider) -> str:
+    """Only document-side settings affect stored vectors. Never persist a URL or key."""
+    return _content_hash(
+        repr(
+            (
+                provider.backend_name,
+                getattr(provider, "document_prefix", ""),
+                getattr(provider, "endpoint", ""),
+                getattr(provider, "requested_dimensions", None),
+            )
+        )
+    )
+
+
+def _current_specs(connection: sqlite3.Connection, doc_id: str) -> list[EmbeddingChunkSpec]:
+    rows = connection.execute(
+        """
+        SELECT d.title,d.type,c.section_name,c.content FROM documents d
+        JOIN chunks c ON c.document_id=d.id WHERE d.id=? ORDER BY c.chunk_id
+    """,
+        (doc_id,),
+    ).fetchall()
+    if not rows:
+        return []
+    return build_embedding_chunks(rows[0][0], rows[0][1], [(r[2], r[3]) for r in rows])
+
+
 def _upsert_embedding_rows(
     connection: sqlite3.Connection,
-    model_id: str,
+    provider: EmbeddingProvider,
     items: Sequence[tuple[str, EmbeddingChunkSpec]],
     packed_vectors: Sequence[tuple[int, bytes]],
 ) -> tuple[set[str], int]:
-    candidate_doc_ids = sorted({doc_id for doc_id, _ in items})
-    live_docs: set[str] = set()
+    profile = embedding_profile(provider)
     embedded_doc_ids: set[str] = set()
     with connection:
-        for start in range(0, len(candidate_doc_ids), _SQL_IN_BATCH_SIZE):
-            id_batch = candidate_doc_ids[start : start + _SQL_IN_BATCH_SIZE]
-            placeholders = ", ".join(["?"] * len(id_batch))
-            live_docs.update(
-                str(row[0])
-                for row in connection.execute(
-                    f"SELECT id FROM documents WHERE id IN ({placeholders})",
-                    id_batch,
-                ).fetchall()
-            )
-        rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes]] = []
+        # Inference runs outside the transaction. Lock only while checking the
+        # current indexed text and committing vectors that still match.
+        if not connection.in_transaction:
+            connection.execute("BEGIN IMMEDIATE")
+        live = {doc_id: set(_current_specs(connection, doc_id)) for doc_id in {i[0] for i in items}}
+        rows_to_upsert: list[tuple[str, str, int, str, int, str, str, bytes, str]] = []
         for (doc_id, spec), (dims, blob) in zip(items, packed_vectors, strict=True):
-            if doc_id not in live_docs:
+            if spec not in live[doc_id]:
                 continue
             rows_to_upsert.append(
                 (
                     doc_id,
                     spec.section_name,
                     spec.chunk_index,
-                    model_id,
+                    provider.model_id,
                     dims,
                     spec.content_hash,
                     spec.chunk_text,
                     blob,
+                    profile,
                 )
             )
             embedded_doc_ids.add(doc_id)
@@ -153,9 +175,9 @@ def _upsert_embedding_rows(
                 """
                 INSERT OR REPLACE INTO embeddings(
                     document_id, section_name, chunk_index, model_id,
-                    dims, content_hash, chunk_text, vector
+                    dims, content_hash, chunk_text, vector, profile
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 rows_to_upsert,
             )
@@ -303,9 +325,9 @@ def sync_document_embeddings(
         """
         SELECT section_name, chunk_index, content_hash, dims
         FROM embeddings
-        WHERE document_id = ? AND model_id = ?
+        WHERE document_id = ? AND model_id = ? AND profile = ?
         """,
-        (document_id, provider.model_id),
+        (document_id, provider.model_id, embedding_profile(provider)),
     ).fetchall()
     existing_map = {(str(row[0]), int(row[1])): (str(row[2]), int(row[3])) for row in existing_rows}
     missing = _find_missing_specs(specs, existing_map, provider.dimensions)
@@ -321,7 +343,7 @@ def sync_document_embeddings(
 
     embedded_doc_ids, chunk_count = _upsert_embedding_rows(
         connection,
-        provider.model_id,
+        provider,
         [(document_id, spec) for spec in missing],
         packed_vectors,
     )
@@ -365,9 +387,9 @@ def backfill_embeddings(
         """
         SELECT document_id, section_name, chunk_index, content_hash, dims
         FROM embeddings
-        WHERE model_id = ?
+        WHERE model_id = ? AND profile = ?
         """,
-        (provider.model_id,),
+        (provider.model_id, embedding_profile(provider)),
     ).fetchall():
         existing_by_doc.setdefault(str(row[0]), {})[(str(row[1]), int(row[2]))] = (
             str(row[3]),
@@ -375,7 +397,7 @@ def backfill_embeddings(
         )
 
     expected_dims = provider.dimensions
-    stale_deletes: list[tuple[str, str, int, str]] = []
+    stale_docs: set[str] = set()
     missing_items: list[tuple[str, EmbeddingChunkSpec]] = []
 
     for doc_row in doc_rows:
@@ -387,19 +409,16 @@ def backfill_embeddings(
         existing_map = existing_by_doc.get(doc_id, {})
         for (sec_name, chunk_idx), (existing_hash, _) in existing_map.items():
             if (sec_name, chunk_idx, existing_hash) not in valid_keys:
-                stale_deletes.append((doc_id, sec_name, chunk_idx, provider.model_id))
+                stale_docs.add(doc_id)
         for spec in _find_missing_specs(specs, existing_map, expected_dims):
             missing_items.append((doc_id, spec))
 
-    if stale_deletes:
+    if stale_docs:
         with connection:
-            connection.executemany(
-                """
-                DELETE FROM embeddings
-                WHERE document_id = ? AND section_name = ? AND chunk_index = ? AND model_id = ?
-                """,
-                stale_deletes,
-            )
+            if not connection.in_transaction:
+                connection.execute("BEGIN IMMEDIATE")
+            for stale_id in stale_docs:
+                prune_stale_embeddings(connection, stale_id, _current_specs(connection, stale_id))
 
     if not missing_items:
         return report
@@ -420,7 +439,7 @@ def backfill_embeddings(
 
         batch_doc_ids, chunk_count = _upsert_embedding_rows(
             connection,
-            provider.model_id,
+            provider,
             batch,
             packed_vectors,
         )
@@ -435,19 +454,17 @@ def has_embeddings_for_model(
     connection: sqlite3.Connection,
     model_id: str,
     dims: int | None = None,
+    profile: str | None = None,
 ) -> bool:
-    """Return True if at least one embedding row exists for model_id (and dims when given)."""
+    sql = "SELECT 1 FROM embeddings WHERE model_id=?"
+    params: list[object] = [model_id]
     if dims is not None:
-        row = connection.execute(
-            "SELECT 1 FROM embeddings WHERE model_id = ? AND dims = ? LIMIT 1",
-            (model_id, dims),
-        ).fetchone()
-    else:
-        row = connection.execute(
-            "SELECT 1 FROM embeddings WHERE model_id = ? LIMIT 1",
-            (model_id,),
-        ).fetchone()
-    return row is not None
+        sql += " AND dims=?"
+        params.append(dims)
+    if profile is not None:
+        sql += " AND profile=?"
+        params.append(profile)
+    return connection.execute(sql + " LIMIT 1", params).fetchone() is not None
 
 
 def _score_blobs_against_query(
@@ -483,6 +500,7 @@ def search_vectors(
     year_min: int | None = None,
     year_max: int | None = None,
     min_score: float = 0.0,
+    profile: str | None = None,
 ) -> list[SearchResult]:
     """Run SQL-prefiltered exact cosine (normalized dot-product) search over embeddings."""
     if not query_vector or top_k <= 0:
@@ -511,6 +529,9 @@ def search_vectors(
             FROM embeddings e
             WHERE e.model_id = ? AND e.dims = ?
         """
+    if profile is not None:
+        sql += " AND e.profile=?"
+        filter_params.append(profile)
     rows = connection.execute(sql, [model_id, dims, *filter_params]).fetchall()
     if not rows:
         return []
@@ -569,9 +590,10 @@ def search_vectors(
             f"""
             SELECT document_id, section_name, chunk_index, chunk_text
             FROM embeddings
-            WHERE model_id = ? AND dims = ? AND document_id IN ({placeholders})
+            WHERE model_id = ? AND dims = ? AND (? IS NULL OR profile=?)
+                AND document_id IN ({placeholders})
             """,
-            [model_id, dims, *id_batch],
+            [model_id, dims, profile, profile, *id_batch],
         ).fetchall():
             chunk_texts[(str(row[0]), str(row[1]), int(row[2]))] = str(row[3])
 

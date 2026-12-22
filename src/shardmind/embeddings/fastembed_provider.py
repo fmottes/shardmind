@@ -55,6 +55,7 @@ class FastEmbedEmbeddingProvider:
         document_prefix: str | None = None,
         dimensions: int | None = None,
         isolate_process: bool | None = None,
+        timeout_seconds: float = 120.0,
     ) -> None:
         clean_model = model_name.strip()
         if not clean_model:
@@ -64,6 +65,9 @@ class FastEmbedEmbeddingProvider:
         if dimensions is not None and dimensions <= 0:
             raise ValueError("dimensions must be positive when provided.")
         default_q, default_d = default_model_prefixes(clean_model)
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be finite and positive.")
+        self._timeout_seconds = timeout_seconds
         self._model_name = clean_model
         self._cache_dir = cache_dir
         self._idle_unload_seconds = idle_unload_seconds
@@ -104,6 +108,10 @@ class FastEmbedEmbeddingProvider:
     @property
     def document_prefix(self) -> str:
         return self._document_prefix
+
+    @property
+    def requested_dimensions(self) -> int | None:
+        return self._requested_dimensions
 
     @property
     def dimensions(self) -> int | None:
@@ -196,12 +204,32 @@ class FastEmbedEmbeddingProvider:
                 "dimensions": self._requested_dimensions,
             }
         )
+        # The idle timer is suspended during inference. Bound both pipe writes
+        # and reads without trying to acquire the lock held by this caller.
+        expired = threading.Event()
+
+        def abort_request() -> None:
+            expired.set()
+            with contextlib.suppress(OSError):
+                worker.kill()
+
+        watchdog = threading.Timer(self._timeout_seconds, abort_request)
+        watchdog.daemon = True
+        watchdog.start()
         try:
-            worker.stdin.write(request + "\n")
-            worker.stdin.flush()
-            response_line = worker.stdout.readline()
+            try:
+                worker.stdin.write(request + "\n")
+                worker.stdin.flush()
+                response_line = worker.stdout.readline()
+            finally:
+                watchdog.cancel()
+                watchdog.join()
+            if expired.is_set():
+                raise TimeoutError
         except OSError as exc:
             self._terminate_worker_locked()
+            if expired.is_set():
+                raise EmbeddingError("FastEmbed worker request timed out.") from exc
             raise EmbeddingError(f"FastEmbed worker IPC failed: {exc}") from exc
         if not response_line:
             self._terminate_worker_locked()
